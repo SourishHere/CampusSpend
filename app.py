@@ -50,9 +50,9 @@ def create_event():
  try:budget=float(d.get("budget"))
  except (TypeError,ValueError):return fail("Enter a valid spending limit.")
  if not 2<=len(name)<=70 or not host or len(host)>40 or not 1<=budget<=100000:return fail("Add an event name, host name, and a valid spending limit.")
- eid=secrets.token_urlsafe(6).replace("-","").replace("_","")[:8].upper();token=secrets.token_urlsafe(24)
- with conn() as c:c.execute("INSERT INTO events VALUES(?,?,?,?,?,?)",(eid,name,budget,0,datetime.now(timezone.utc).isoformat(),digest(token)))
- session["host:"+eid]=digest(token);log_event("event.created",{"event_id":eid})
+ eid=secrets.token_urlsafe(6).replace("-","").replace("_","")[:8].upper();token=password;host_hash=digest(token)
+ with conn() as c:c.execute("INSERT INTO events VALUES(?,?,?,?,?,?)",(eid,name,budget,0,datetime.now(timezone.utc).isoformat(),host_hash))
+ session["host:"+eid]=host_hash;log_event("event.created",{"event_id":eid})
  return jsonify(id=eid,name=name,budget=budget,host_token=token,invite_url=request.host_url.rstrip("/")+"/join/"+eid),201
 @app.get("/join/<eid>")
 def join_page(eid):
