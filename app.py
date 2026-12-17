@@ -62,7 +62,7 @@ def join_page(eid):
 def event_info(eid):
  e=event_for(eid)
  if not e:return fail("Event not found.",404)
- with conn() as c:people=c.execute("SELECT name,active FROM participants WHERE event_id=? ORDER BY name",(eid,)).fetchall()
+ with conn() as c:people=c.execute("SELECT id,name,active FROM participants WHERE event_id=? ORDER BY name",(eid,)).fetchall()
  return jsonify(id=eid,name=e["name"],budget=e["budget"],drawn=bool(e["drawn"]),participants=[dict(x) for x in people],host=host_ok(eid))
 @app.post("/api/events/<eid>/host-login")
 def host_login(eid):
