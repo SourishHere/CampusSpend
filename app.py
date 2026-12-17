@@ -1,200 +1,128 @@
-import os, sqlite3, csv, io, calendar, logging
-from datetime import date, datetime, timedelta
+import os, sqlite3, secrets, hashlib, hmac, json, io, csv, logging
 from pathlib import Path
-from flask import Flask, jsonify, request, render_template, make_response
-from aws_services import log_event, upload_csv_backup, aws_status
+from datetime import datetime, timezone
+from flask import Flask, request, jsonify, render_template, session, redirect, url_for
+from aws_services import log_event, aws_status
 BASE=Path(__file__).resolve().parent
-DB=Path(os.getenv("CAMPUSSPEND_DB",BASE/"campusspend.db"))
-CATS={"Food","Travel","Hostel","Education","Shopping","Entertainment","Health","Other"}
-PAYMENTS={"UPI","Cash","Card","Bank transfer","Other"}
-app=Flask(__name__)
-
-def db():
- c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; c.execute("PRAGMA foreign_keys=ON"); return c
-def month_ok(m):
- try: datetime.strptime(m,"%Y-%m"); return True
- except (ValueError,TypeError): return False
+DB=Path(os.getenv("SANTASORTED_DB",BASE/"secret_santa.db"))
+app=Flask(__name__); app.secret_key=os.getenv("FLASK_SECRET_KEY") or "dev-only-change-this-secret-key"
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE")=="1",MAX_CONTENT_LENGTH=1_000_000)
+def conn():
+ c=sqlite3.connect(DB);c.row_factory=sqlite3.Row;c.execute("PRAGMA foreign_keys=ON");return c
+def digest(v):return hashlib.sha256(v.encode()).hexdigest()
 def init():
- with db() as c:
+ with conn() as c:
   c.executescript("""
-  CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY,title TEXT NOT NULL,amount REAL NOT NULL,category TEXT NOT NULL,spent_on TEXT NOT NULL,payment_method TEXT NOT NULL DEFAULT 'UPI',note TEXT NOT NULL DEFAULT '',created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-  CREATE INDEX IF NOT EXISTS ix_exp_date ON expenses(spent_on);
-  CREATE TABLE IF NOT EXISTS budgets(id INTEGER PRIMARY KEY,month TEXT NOT NULL,category TEXT NOT NULL,amount REAL NOT NULL,UNIQUE(month,category));
-  CREATE TABLE IF NOT EXISTS recurring(id INTEGER PRIMARY KEY,title TEXT NOT NULL,amount REAL NOT NULL,category TEXT NOT NULL,payment_method TEXT NOT NULL,day INTEGER NOT NULL,last_recorded TEXT);
-  CREATE TABLE IF NOT EXISTS groups_data(id INTEGER PRIMARY KEY,name TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS members(id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL REFERENCES groups_data(id) ON DELETE CASCADE,name TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS bills(id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL REFERENCES groups_data(id) ON DELETE CASCADE,title TEXT NOT NULL,paid_by TEXT NOT NULL,amount REAL NOT NULL,spent_on TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,name TEXT NOT NULL,budget REAL NOT NULL,drawn INTEGER NOT NULL DEFAULT 0,created TEXT NOT NULL,host_hash TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS participants(id TEXT PRIMARY KEY,event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,name TEXT NOT NULL,pin_hash TEXT NOT NULL,wishlist TEXT NOT NULL DEFAULT '',active INTEGER NOT NULL DEFAULT 1,UNIQUE(event_id,name));
+  CREATE TABLE IF NOT EXISTS assignments(event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,giver_id TEXT NOT NULL REFERENCES participants(id),receiver_id TEXT NOT NULL REFERENCES participants(id),PRIMARY KEY(event_id,giver_id),UNIQUE(event_id,receiver_id));
   """)
-def valid_exp(d):
- try: amt=float(d.get("amount")); datetime.strptime(d.get("spent_on",""),"%Y-%m-%d")
- except (ValueError,TypeError): return "Enter a valid amount and date."
- if not d.get("title","").strip() or len(d["title"])>80 or not 0<amt<=1e7 or d.get("category") not in CATS or d.get("payment_method","UPI") not in PAYMENTS: return "Check the expense details."
- return None
-def item(r):
- x=dict(r)
- if "amount" in x: x["amount"]=round(float(x["amount"]),2)
- return x
-@app.get("/")
-def home(): return render_template("index.html")
-@app.get("/api/expenses")
-def expenses():
- m=request.args.get("month"); cat=request.args.get("category"); q=request.args.get("search","").strip()
- if m and not month_ok(m): return jsonify(error="Month must be YYYY-MM."),400
- sql="SELECT * FROM expenses WHERE 1=1"; p=[]
- if m: sql+=" AND substr(spent_on,1,7)=?"; p.append(m)
- if cat: sql+=" AND category=?"; p.append(cat)
- if q: sql+=" AND (title LIKE ? OR note LIKE ?)"; p += ["%"+q+"%","%"+q+"%"]
- with db() as c: rows=c.execute(sql+" ORDER BY spent_on DESC,id DESC",p).fetchall()
- return jsonify([item(r) for r in rows])
-@app.post("/api/expenses")
-def add_expense():
- d=request.get_json(silent=True) or {}; err=valid_exp(d)
- if err:return jsonify(error=err),400
- with db() as c:
-  cur=c.execute("INSERT INTO expenses(title,amount,category,spent_on,payment_method,note) VALUES(?,?,?,?,?,?)",(d["title"].strip(),float(d["amount"]),d["category"],d["spent_on"],d.get("payment_method","UPI"),d.get("note","").strip()))
-  r=c.execute("SELECT * FROM expenses WHERE id=?",(cur.lastrowid,)).fetchone()
- log_event("expense.created",{"id":r["id"],"amount":r["amount"],"category":r["category"]})
- return jsonify(item(r)),201
-@app.put("/api/expenses/<int:i>")
-def edit_expense(i):
- d=request.get_json(silent=True) or {}; err=valid_exp(d)
- if err:return jsonify(error=err),400
- with db() as c:
-  cur=c.execute("UPDATE expenses SET title=?,amount=?,category=?,spent_on=?,payment_method=?,note=? WHERE id=?",(d["title"].strip(),float(d["amount"]),d["category"],d["spent_on"],d.get("payment_method","UPI"),d.get("note","").strip(),i))
-  if not cur.rowcount:return jsonify(error="Expense not found."),404
-  r=c.execute("SELECT * FROM expenses WHERE id=?",(i,)).fetchone()
- log_event("expense.updated",{"id":i}); return jsonify(item(r))
-@app.delete("/api/expenses/<int:i>")
-def remove_expense(i):
- with db() as c: cur=c.execute("DELETE FROM expenses WHERE id=?",(i,))
- if not cur.rowcount:return jsonify(error="Expense not found."),404
- log_event("expense.deleted",{"id":i}); return jsonify(message="Deleted")
-@app.get("/api/summary")
-def summary():
- m=request.args.get("month") or date.today().strftime("%Y-%m")
- if not month_ok(m):return jsonify(error="Month must be YYYY-MM."),400
- prev=(datetime.strptime(m+"-01","%Y-%m-%d").date()-timedelta(days=1)).strftime("%Y-%m")
- with db() as c:
-  total=c.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE substr(spent_on,1,7)=?",(m,)).fetchone()[0]
-  count=c.execute("SELECT COUNT(*) FROM expenses WHERE substr(spent_on,1,7)=?",(m,)).fetchone()[0]
-  cats=c.execute("SELECT category,SUM(amount) total FROM expenses WHERE substr(spent_on,1,7)=? GROUP BY category ORDER BY total DESC",(m,)).fetchall()
-  daily=c.execute("SELECT spent_on day,SUM(amount) total FROM expenses WHERE substr(spent_on,1,7)=? GROUP BY spent_on ORDER BY spent_on",(m,)).fetchall()
-  old=c.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE substr(spent_on,1,7)=?",(prev,)).fetchone()[0]
- return jsonify(month=m,total=round(total,2),count=count,average=round(total/count,2) if count else 0,previous_total=round(old,2),categories=[dict(category=x["category"],total=round(x["total"],2)) for x in cats],daily=[dict(day=x["day"],total=round(x["total"],2)) for x in daily])
-@app.get("/api/budgets")
-def budgets():
- m=request.args.get("month") or date.today().strftime("%Y-%m")
- if not month_ok(m):return jsonify(error="Month must be YYYY-MM."),400
- with db() as c:
-  bs=c.execute("SELECT * FROM budgets WHERE month=? ORDER BY category",(m,)).fetchall()
-  totals={r["category"]:r["spent"] for r in c.execute("SELECT category,SUM(amount) spent FROM expenses WHERE substr(spent_on,1,7)=? GROUP BY category",(m,))}
-  overall=c.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE substr(spent_on,1,7)=?",(m,)).fetchone()[0]
- out=[]
- for b in bs:
-  used=float(overall) if b["category"]=="Overall" else float(totals.get(b["category"],0)); limit=float(b["amount"]); pct=used/limit*100
-  out.append(dict(id=b["id"],category=b["category"],amount=limit,spent=round(used,2),remaining=round(limit-used,2),percent=round(pct,1),status="over" if pct>=100 else "warning" if pct>=80 else "ok"))
- return jsonify(out)
-@app.post("/api/budgets")
-def save_budget():
- d=request.get_json(silent=True) or {}; m=d.get("month"); cat=d.get("category","Overall")
- try: amt=float(d.get("amount"))
- except (ValueError,TypeError):return jsonify(error="Enter a valid budget amount."),400
- if not month_ok(m) or cat not in CATS|{"Overall"} or not 0<amt<=1e8:return jsonify(error="Invalid month, category, or amount."),400
- with db() as c:c.execute("INSERT INTO budgets(month,category,amount) VALUES(?,?,?) ON CONFLICT(month,category) DO UPDATE SET amount=excluded.amount",(m,cat,amt))
- log_event("budget.saved",{"month":m,"category":cat,"amount":amt});return jsonify(message="Budget saved"),201
-@app.delete("/api/budgets/<int:i>")
-def del_budget(i):
- with db() as c:cur=c.execute("DELETE FROM budgets WHERE id=?",(i,))
- if not cur.rowcount:return jsonify(error="Budget not found."),404
- return jsonify(message="Deleted")
-@app.get("/api/recurring")
-def get_recurring():
- with db() as c:rows=c.execute("SELECT * FROM recurring ORDER BY day,title").fetchall()
- return jsonify([dict(r) for r in rows])
-@app.post("/api/recurring")
-def add_recurring():
- d=request.get_json(silent=True) or {}
- try:amt=float(d["amount"]);day=int(d["day"])
- except (ValueError,TypeError,KeyError):return jsonify(error="Enter a valid amount and day."),400
- if not d.get("title","").strip() or amt<=0 or day<1 or day>31 or d.get("category") not in CATS or d.get("payment_method","UPI") not in PAYMENTS:return jsonify(error="Invalid recurring expense."),400
- with db() as c:cur=c.execute("INSERT INTO recurring(title,amount,category,payment_method,day) VALUES(?,?,?,?,?)",(d["title"].strip(),amt,d["category"],d.get("payment_method","UPI"),day));r=c.execute("SELECT * FROM recurring WHERE id=?",(cur.lastrowid,)).fetchone()
- return jsonify(dict(r)),201
-@app.post("/api/recurring/<int:i>/record")
-def record_recurring(i):
- d=request.get_json(silent=True) or {};m=d.get("month") or date.today().strftime("%Y-%m")
- if not month_ok(m):return jsonify(error="Invalid month."),400
- with db() as c:
-  r=c.execute("SELECT * FROM recurring WHERE id=?",(i,)).fetchone()
-  if not r:return jsonify(error="Recurring item not found."),404
-  if r["last_recorded"]==m:return jsonify(error="Already recorded for this month."),409
-  y,mo=map(int,m.split("-"));day=min(r["day"],calendar.monthrange(y,mo)[1]);spent=f"{m}-{day:02d}"
-  cur=c.execute("INSERT INTO expenses(title,amount,category,spent_on,payment_method,note) VALUES(?,?,?,?,?,?)",(r["title"],r["amount"],r["category"],spent,r["payment_method"],"Recurring expense"))
-  c.execute("UPDATE recurring SET last_recorded=? WHERE id=?",(m,i));out=c.execute("SELECT * FROM expenses WHERE id=?",(cur.lastrowid,)).fetchone()
- log_event("recurring.recorded",{"id":i,"month":m});return jsonify(item(out)),201
-@app.delete("/api/recurring/<int:i>")
-def del_recurring(i):
- with db() as c:cur=c.execute("DELETE FROM recurring WHERE id=?",(i,))
- if not cur.rowcount:return jsonify(error="Not found."),404
- return jsonify(message="Deleted")
-@app.get("/api/groups")
-def get_groups():
- with db() as c:
-  gs=c.execute("SELECT * FROM groups_data ORDER BY id DESC").fetchall();out=[]
-  for g in gs:
-   members=[x["name"] for x in c.execute("SELECT name FROM members WHERE group_id=?",(g["id"],))]
-   bills=[dict(x) for x in c.execute("SELECT * FROM bills WHERE group_id=? ORDER BY id DESC",(g["id"],))]
-   out.append(dict(id=g["id"],name=g["name"],members=members,bills=bills))
- return jsonify(out)
-@app.post("/api/groups")
-def add_group():
- d=request.get_json(silent=True) or {};name=str(d.get("name","")).strip();members=[str(x).strip() for x in d.get("members",[]) if str(x).strip()]
- if not name or len(members)<2 or len(members)>20 or len({x.lower() for x in members})!=len(members):return jsonify(error="Enter a group name and 2–20 unique members."),400
- with db() as c:
-  cur=c.execute("INSERT INTO groups_data(name) VALUES(?)",(name,));gid=cur.lastrowid;c.executemany("INSERT INTO members(group_id,name) VALUES(?,?)",[(gid,x) for x in members])
- return jsonify(id=gid,name=name,members=members,bills=[]),201
-@app.post("/api/groups/<int:i>/bills")
-def add_bill(i):
- d=request.get_json(silent=True) or {}
- try:amt=float(d["amount"]);spent=d.get("spent_on") or date.today().isoformat();datetime.strptime(spent,"%Y-%m-%d")
- except (ValueError,TypeError,KeyError):return jsonify(error="Invalid bill amount or date."),400
- with db() as c:
-  names=[x["name"] for x in c.execute("SELECT name FROM members WHERE group_id=?",(i,))]
-  if not names:return jsonify(error="Group not found."),404
-  if d.get("paid_by") not in names or not d.get("title","").strip() or amt<=0:return jsonify(error="Invalid title, payer, or amount."),400
-  cur=c.execute("INSERT INTO bills(group_id,title,paid_by,amount,spent_on) VALUES(?,?,?,?,?)",(i,d["title"].strip(),d["paid_by"],amt,spent))
-  c.execute("INSERT INTO expenses(title,amount,category,spent_on,payment_method,note) VALUES(?,?,?,?,?,?)",("Shared: "+d["title"],amt,"Other",spent,"Other","Group bill paid by "+d["paid_by"]))
-  bill=c.execute("SELECT * FROM bills WHERE id=?",(cur.lastrowid,)).fetchone()
- return jsonify(dict(bill)),201
-@app.get("/api/groups/<int:i>/balances")
-def balances(i):
- with db() as c:
-  names=[x["name"] for x in c.execute("SELECT name FROM members WHERE group_id=?",(i,))]
-  if not names:return jsonify(error="Group not found."),404
-  paid={n:0.0 for n in names}
-  for b in c.execute("SELECT paid_by,amount FROM bills WHERE group_id=?",(i,)):paid[b["paid_by"]]+=b["amount"]
- total=sum(paid.values());share=total/len(names)
- return jsonify(total=round(total,2),per_person=round(share,2),balances=[dict(name=n,paid=round(paid[n],2),share=round(share,2),balance=round(paid[n]-share,2)) for n in names])
-def csv_text(m):
- with db() as c:rows=c.execute("SELECT title,amount,category,spent_on,payment_method,note FROM expenses WHERE substr(spent_on,1,7)=? ORDER BY spent_on",(m,)).fetchall()
- s=io.StringIO();w=csv.writer(s);w.writerow(["Title","Amount INR","Category","Date","Payment","Note"]);w.writerows([tuple(r) for r in rows]);return s.getvalue()
-@app.get("/api/export.csv")
-def export_csv():
- m=request.args.get("month") or date.today().strftime("%Y-%m")
- if not month_ok(m):return jsonify(error="Invalid month."),400
- res=make_response("\ufeff"+csv_text(m));res.headers["Content-Type"]="text/csv; charset=utf-8";res.headers["Content-Disposition"]=f'attachment; filename="campusspend-{m}.csv"';return res
-@app.post("/api/export/s3")
-def export_s3():
- d=request.get_json(silent=True) or {};m=d.get("month") or date.today().strftime("%Y-%m")
- if not month_ok(m):return jsonify(error="Invalid month."),400
- result=upload_csv_backup(m,csv_text(m))
- if not result["ok"]:return jsonify(error=result["message"]),503
- log_event("export.s3_uploaded",{"month":m,"key":result["key"]});return jsonify(message="Uploaded CSV backup to S3.",key=result["key"])
-@app.get("/api/cloud/status")
-def cloud():return jsonify(aws_status())
-@app.post("/api/demo-data")
-def demo():
- d=date.today();examples=[("Campus lunch",120,"Food",d.isoformat(),"UPI","Campus canteen"),("Metro / bus",65,"Travel",d.isoformat(),"UPI","Commute"),("Notebook",180,"Education",d.isoformat(),"Cash","Stationery"),("Groceries",340,"Food",d.isoformat(),"Card","Shared groceries"),("Laundry",90,"Hostel",d.isoformat(),"UPI","Hostel laundry")]
- with db() as c:c.executemany("INSERT INTO expenses(title,amount,category,spent_on,payment_method,note) VALUES(?,?,?,?,?,?)",examples)
- return jsonify(message="Sample expenses added.",added=len(examples)),201
 init()
+def fail(msg,code=400):return jsonify(error=msg),code
+def event_for(eid):
+ with conn() as c:return c.execute("SELECT * FROM events WHERE id=?",(eid,)).fetchone()
+def current_participant(eid):
+ pid=session.get("participant:"+eid)
+ if not pid:return None
+ with conn() as c:return c.execute("SELECT * FROM participants WHERE id=? AND event_id=? AND active=1",(pid,eid)).fetchone()
+def host_ok(eid):
+ e=event_for(eid);return bool(e and session.get("host:"+eid)==e["host_hash"])
+@app.get("/")
+def home():return render_template("index.html")
+@app.get("/api/status")
+def status():return jsonify(aws=aws_status(),mode="SQLite local database; AWS audit logging optional")
+@app.post("/api/events")
+def create_event():
+ d=request.get_json(silent=True) or {};name=str(d.get("name","")).strip();host=str(d.get("host","")).strip();password=str(d.get("password",""))
+ try:budget=float(d.get("budget"))
+ except (TypeError,ValueError):return fail("Enter a valid spending limit.")
+ if not 2<=len(name)<=70 or not host or len(host)>40 or len(password)<8 or not 1<=budget<=100000:return fail("Add an event name, host name, password (8+ characters), and a valid budget.")
+ eid=secrets.token_urlsafe(6).replace("-","").replace("_","")[:8].upper();token=secrets.token_urlsafe(24)
+ with conn() as c:c.execute("INSERT INTO events VALUES(?,?,?,?,?,?)",(eid,name,budget,0,datetime.now(timezone.utc).isoformat(),digest(token)))
+ session["host:"+eid]=digest(token);session["host_password:"+eid]=digest(password)
+ log_event("event.created",{"event_id":eid})
+ return jsonify(id=eid,name=name,budget=budget,host_token=token,host_password=password,invite_url=request.host_url.rstrip("/")+"/join/"+eid),201
+@app.get("/join/<eid>")
+def join_page(eid):
+ if not event_for(eid):return render_template("index.html",missing_event=True)
+ return render_template("index.html",join_event=eid)
+@app.get("/api/events/<eid>")
+def event_info(eid):
+ e=event_for(eid)
+ if not e:return fail("Event not found.",404)
+ with conn() as c:people=c.execute("SELECT name,active FROM participants WHERE event_id=? ORDER BY name",(eid,)).fetchall()
+ return jsonify(id=eid,name=e["name"],budget=e["budget"],drawn=bool(e["drawn"]),participants=[dict(x) for x in people],host=host_ok(eid))
+@app.post("/api/events/<eid>/host-login")
+def host_login(eid):
+ e=event_for(eid);d=request.get_json(silent=True) or {}
+ if not e or not hmac.compare_digest(e["host_hash"],digest(str(d.get("token","")))):return fail("Invalid organiser access key.",403)
+ session["host:"+eid]=e["host_hash"];return jsonify(ok=True)
+@app.post("/api/events/<eid>/join")
+def join(eid):
+ e=event_for(eid);d=request.get_json(silent=True) or {};name=str(d.get("name","")).strip();pin=str(d.get("pin",""))
+ if not e:return fail("Event not found.",404)
+ if e["drawn"]:return fail("Registration is closed because the draw is complete.",409)
+ if not 2<=len(name)<=40 or len(pin)<6:return fail("Use a name (2–40 characters) and a passphrase of at least 6 characters.")
+ pid=secrets.token_urlsafe(12)
+ try:
+  with conn() as c:c.execute("INSERT INTO participants(id,event_id,name,pin_hash) VALUES(?,?,?,?)",(pid,eid,name,digest(pin)))
+ except sqlite3.IntegrityError:return fail("That participant name is already taken in this event.")
+ session["participant:"+eid]=pid
+ log_event("participant.joined",{"event_id":eid})
+ return jsonify(ok=True,name=name),201
+@app.post("/api/events/<eid>/participant-login")
+def participant_login(eid):
+ d=request.get_json(silent=True) or {};name=str(d.get("name","")).strip();pin=str(d.get("pin",""))
+ with conn() as c:p=c.execute("SELECT * FROM participants WHERE event_id=? AND name=? AND active=1",(eid,name)).fetchone()
+ if not p or not hmac.compare_digest(p["pin_hash"],digest(pin)):return fail("Name or passphrase is incorrect.",403)
+ session["participant:"+eid]=p["id"];return jsonify(ok=True,name=p["name"])
+@app.get("/api/events/<eid>/me")
+def me(eid):
+ p=current_participant(eid)
+ if not p:return fail("Sign in as a participant first.",401)
+ e=event_for(eid)
+ with conn() as c:
+  a=c.execute("SELECT p.name,p.wishlist FROM assignments a JOIN participants p ON p.id=a.receiver_id WHERE a.event_id=? AND a.giver_id=?",(eid,p["id"])).fetchone()
+ return jsonify(name=p["name"],wishlist=p["wishlist"],drawn=bool(e["drawn"]),recipient=dict(a) if a else None,budget=e["budget"])
+@app.put("/api/events/<eid>/wishlist")
+def wishlist(eid):
+ p=current_participant(eid)
+ if not p:return fail("Sign in first.",401)
+ d=request.get_json(silent=True) or {};w=str(d.get("wishlist","")).strip()
+ if len(w)>1500:return fail("Wishlist must be under 1,500 characters.")
+ with conn() as c:c.execute("UPDATE participants SET wishlist=? WHERE id=?",(w,p["id"]))
+ return jsonify(ok=True)
+@app.post("/api/events/<eid>/draw")
+def draw(eid):
+ if not host_ok(eid):return fail("Organiser access required.",403)
+ e=event_for(eid)
+ if e["drawn"]:return fail("The draw has already happened. Assignments cannot be redrawn.",409)
+ with conn() as c:people=c.execute("SELECT id FROM participants WHERE event_id=? AND active=1 ORDER BY id",(eid,)).fetchall()
+ ids=[p["id"] for p in people]
+ if len(ids)<3:return fail("At least 3 participants are required for a fair Secret Santa draw.")
+ # Shuffle until no one is assigned to themselves. The assignment is stored only server-side.
+ receivers=ids[:]
+ for _ in range(1000):
+  secrets.SystemRandom().shuffle(receivers)
+  if all(a!=b for a,b in zip(ids,receivers)):break
+ else:return fail("Could not generate assignments. Please try again.")
+ with conn() as c:
+  c.executemany("INSERT INTO assignments(event_id,giver_id,receiver_id) VALUES(?,?,?)",[(eid,a,b) for a,b in zip(ids,receivers)])
+  c.execute("UPDATE events SET drawn=1 WHERE id=?",(eid,))
+ log_event("event.draw_completed",{"event_id":eid,"participants":len(ids)})
+ return jsonify(ok=True,message="Secret Santa assignments are ready. Each participant can sign in to reveal their own recipient.")
+@app.post("/api/events/<eid>/participants/<pid>/remove")
+def remove_participant(eid,pid):
+ if not host_ok(eid):return fail("Organiser access required.",403)
+ e=event_for(eid)
+ if e["drawn"]:return fail("Participants cannot be removed after the draw. This protects existing assignments.",409)
+ with conn() as c:
+  cur=c.execute("UPDATE participants SET active=0 WHERE id=? AND event_id=?",(pid,eid))
+ if not cur.rowcount:return fail("Participant not found.",404)
+ return jsonify(ok=True)
+@app.post("/api/logout/<eid>")
+def logout(eid):
+ session.pop("participant:"+eid,None);session.pop("host:"+eid,None);return jsonify(ok=True)
+@app.get("/health")
+def health():return jsonify(status="ok")
 if __name__=="__main__":app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")),debug=os.getenv("FLASK_DEBUG")=="1")
