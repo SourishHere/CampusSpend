@@ -2,5 +2,10 @@
 .venv
 __pycache__
 *.pyc
-campusspend.db
+*.db
+*.sqlite
+*.sqlite3
+.pytest_cache/
+tests/
+.github/
 .env
