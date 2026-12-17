@@ -2,6 +2,8 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 _tmp = tempfile.TemporaryDirectory()
 os.environ["SANTASORTED_DB"] = str(Path(_tmp.name) / "secret-santa-tests.db")
