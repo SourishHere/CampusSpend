@@ -3,7 +3,7 @@
 A festive Secret Santa exchange app for college groups, friends and teams. Create an exchange, invite participants with a short code, collect private wishlists, and run a one-time Secret Santa draw. Each participant can reveal only their own recipient and that person's wishlist.
 
 ## Features
-- Create an exchange with a spending limit and organiser credentials.
+- Create an exchange with a spending limit and a generated organiser access key.
 - Join by exchange code and register with a unique name + private passphrase.
 - Participant-specific wishlist editing.
 - Cryptographically shuffled assignment generation; no self-assignment and one recipient per giver.
@@ -24,13 +24,13 @@ python app.py
 Open port 5000. Set `FLASK_SECRET_KEY` to a long random value before any shared deployment.
 
 ## How to use
-1. Create an exchange. Save the organiser access key displayed once.
+1. Create an exchange. Save the generated organiser access key displayed once.
 2. Share the exchange code/link with participants.
 3. Participants join with their name and a passphrase (6+ characters).
 4. Once at least 3 people have joined, the organiser runs the draw.
 5. Each participant signs in and privately sees their recipient and recipient wishlist.
 
-The organiser access key is returned once at event creation. The organiser browser session is authenticated by that key; for a fresh browser session, organiser re-authentication can be added in the organiser flow. Do not share the key.
+The organiser access key is returned once at event creation. Save it securely: it is required to regain organiser access from another browser or device. Do not share the key.
 
 ## AWS deployment
 The container is ready to run on an AWS compute service such as EC2. For a persistent single-instance deployment, mount a persistent EBS volume and set `SANTASORTED_DB` to a file on that volume. Set `FLASK_SECRET_KEY` from AWS Systems Manager Parameter Store or Secrets Manager. Use HTTPS via an Application Load Balancer or reverse proxy.
