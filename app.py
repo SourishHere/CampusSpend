@@ -50,7 +50,7 @@ def create_event():
  try:budget=float(d.get("budget"))
  except (TypeError,ValueError):return fail("Enter a valid spending limit.")
  if not 2<=len(name)<=70 or not host or len(host)>40 or not 1<=budget<=100000:return fail("Add an event name, host name, password (8+ characters), and a valid budget.")
- eid=secrets.token_urlsafe(6).replace("-","").replace("_","")[:8].upper();token=secrets.token_urlsafe(24)
+ eid=secrets.token_urlsafe(6).replace("-","").replace("_","")[:8].upper();token=password
  with conn() as c:c.execute("INSERT INTO events VALUES(?,?,?,?,?,?)",(eid,name,budget,0,datetime.now(timezone.utc).isoformat(),digest(token)))
  session["host:"+eid]=digest(token);log_event("event.created",{"event_id":eid})
  return jsonify(id=eid,name=name,budget=budget,host_token=token,invite_url=request.host_url.rstrip("/")+"/join/"+eid),201
