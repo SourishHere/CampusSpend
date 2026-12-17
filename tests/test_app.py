@@ -20,7 +20,6 @@ class SecretSantaTests(unittest.TestCase):
             "name": "Test Exchange",
             "host": "Organizer",
             "budget": 500,
-            "password": "organiser-key-123",
         })
         self.assertEqual(response.status_code, 201)
         self.event = response.get_json()
@@ -62,7 +61,7 @@ class SecretSantaTests(unittest.TestCase):
         wrong = fresh.post(f"/api/events/{self.eid}/host-login", json={"token": "wrong"})
         self.assertEqual(wrong.status_code, 403)
         login = fresh.post(f"/api/events/{self.eid}/host-login", json={
-            "token": "organiser-key-123"
+            "token": self.event["host_token"]
         })
         self.assertEqual(login.status_code, 200)
         self.assertTrue(fresh.get(f"/api/events/{self.eid}").get_json()["host"])
