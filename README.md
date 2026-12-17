@@ -33,7 +33,7 @@ Open port 5000. Set `FLASK_SECRET_KEY` to a long random value before any shared 
 The organiser access key is returned once at event creation. Save it securely: it is required to regain organiser access from another browser or device. Do not share the key.
 
 ## AWS deployment
-The container is ready to run on an AWS compute service such as EC2. For a persistent single-instance deployment, mount a persistent EBS volume and set `SANTASORTED_DB` to a file on that volume. Set `FLASK_SECRET_KEY` from AWS Systems Manager Parameter Store or Secrets Manager. Use HTTPS via an Application Load Balancer or reverse proxy.
+The container is ready to run on an AWS compute service such as EC2. Set `APP_ENV=production` and a strong `FLASK_SECRET_KEY`; the app refuses to start in production without it. For a persistent single-instance deployment, mount a persistent EBS volume and set `SANTASORTED_DB` to a file on that volume. Set `FLASK_SECRET_KEY` from AWS Systems Manager Parameter Store or Secrets Manager. Use HTTPS via an Application Load Balancer or reverse proxy.
 
 Optional DynamoDB audit logging:
 - Create a table with partition key `event_id` (String).
@@ -42,7 +42,7 @@ Optional DynamoDB audit logging:
 - The app writes minimal event audit records; it does not store participant passwords or wishlists in DynamoDB.
 
 ## Security and limitations
-- Passphrases are stored as SHA-256 digests in this MVP; use a password-hashing KDF (Argon2id/scrypt) before production.
+- Participant passphrases and organiser access keys are stored using Werkzeug scrypt password hashes.
 - Session cookies are HttpOnly and SameSite=Lax; set `COOKIE_SECURE=1` behind HTTPS.
 - No email/SMS invitations; share the generated invite URL manually.
 - Draws are irreversible; remove dropouts before drawing. This MVP does not support redraw or post-draw reassignment.
