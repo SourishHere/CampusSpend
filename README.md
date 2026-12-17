@@ -1,33 +1,53 @@
-# CampusSpend
+# Secret Santa, Sorted 🎁
 
-Student Expense Tracker & Budget Companion built with Flask, SQLite, HTML/CSS/JavaScript and Chart.js.
+A festive Secret Santa exchange app for college groups, friends and teams. Create an exchange, invite participants with a short code, collect private wishlists, and run a one-time Secret Santa draw. Each participant can reveal only their own recipient and that person's wishlist.
 
 ## Features
-- Expense create, edit, delete, search and month/category filters.
-- Monthly dashboard, daily spending chart and category breakdown.
-- Overall and category budgets with 80% warning and overspending alerts.
-- Recurring expense templates with one-click monthly recording and duplicate protection.
-- Group bill splitting with equal-share balances.
-- Monthly CSV download and optional Amazon S3 encrypted CSV backup.
-- Optional Amazon DynamoDB event logging for expense and budget activity.
-- Responsive dashboard and dark mode.
+- Create an exchange with a spending limit and organiser credentials.
+- Join by exchange code and register with a unique name + private passphrase.
+- Participant-specific wishlist editing.
+- Cryptographically shuffled assignment generation; no self-assignment and one recipient per giver.
+- Private reveal: a participant sees only their own recipient and wishlist.
+- Organiser can remove participants before the draw; assignments lock permanently after drawing.
+- Mobile-responsive festive interface.
+- SQLite persistence for local/single-instance deployment.
+- Optional DynamoDB audit events through boto3.
+- Docker support and health endpoint at `/health`.
 
-## Run locally
-\`\`\`bash
+## Run in GitHub Codespaces / locally
+```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python app.py
-\`\`\`
-Open http://localhost:5000.
+```
+Open port 5000. Set `FLASK_SECRET_KEY` to a long random value before any shared deployment.
 
-## AWS integration
-Create an S3 bucket (keep Block Public Access enabled) and a DynamoDB table with partition key \`event_id\` (String). Configure \`AWS_REGION\`, \`AWS_S3_BUCKET\`, and \`AWS_DDB_TABLE\`. Use an IAM role or the AWS credential provider chain; never commit access keys.
+## How to use
+1. Create an exchange. Save the organiser access key displayed once.
+2. Share the exchange code/link with participants.
+3. Participants join with their name and a passphrase (6+ characters).
+4. Once at least 3 people have joined, the organiser runs the draw.
+5. Each participant signs in and privately sees their recipient and recipient wishlist.
 
-The app uploads month-specific CSV exports to S3 with server-side encryption and writes application event records to DynamoDB. Minimum IAM actions: \`s3:PutObject\` on \`arn:aws:s3:::YOUR_BUCKET/exports/*\` and \`dynamodb:PutItem\` on your table ARN. \`/api/cloud/status\` only reports configuration presence; verify live permissions by successfully uploading a CSV.
+The organiser access key is returned once at event creation. The organiser browser session is authenticated by that key; for a fresh browser session, organiser re-authentication can be added in the organiser flow. Do not share the key.
 
-## Container
-Dockerfile included for container deployment. The app listens on port 8080 in the container. Configure AWS environment variables and attach the IAM role to the running service. SQLite is for a single-instance demo, not a multi-instance production database.
+## AWS deployment
+The container is ready to run on an AWS compute service such as EC2. For a persistent single-instance deployment, mount a persistent EBS volume and set `SANTASORTED_DB` to a file on that volume. Set `FLASK_SECRET_KEY` from AWS Systems Manager Parameter Store or Secrets Manager. Use HTTPS via an Application Load Balancer or reverse proxy.
 
-## Limitations
-This is a learning project, not a payment processor. Shared bills are divided equally; no payments are initiated. Do not enter bank credentials or card details.
+Optional DynamoDB audit logging:
+- Create a table with partition key `event_id` (String).
+- Set `AWS_REGION` and `AWS_DDB_TABLE`.
+- Attach an EC2 instance role with `dynamodb:PutItem` permission on that table.
+- The app writes minimal event audit records; it does not store participant passwords or wishlists in DynamoDB.
+
+## Security and limitations
+- Passphrases are stored as SHA-256 digests in this MVP; use a password-hashing KDF (Argon2id/scrypt) before production.
+- Session cookies are HttpOnly and SameSite=Lax; set `COOKIE_SECURE=1` behind HTTPS.
+- No email/SMS invitations; share the generated invite URL manually.
+- Draws are irreversible; remove dropouts before drawing. This MVP does not support redraw or post-draw reassignment.
+- SQLite is intended for one application instance. Do not horizontally scale without migrating the data layer to a shared database such as DynamoDB/RDS.
+- Do not put real personal, financial, or sensitive information in wishlists.
+
+## Demo flow (under 3 minutes)
+Create exchange → join as 3 participants in separate private/incognito sessions → add wishlists → draw → reveal each recipient → show that each participant sees only their own assignment.
