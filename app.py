@@ -7,12 +7,20 @@ from flask import Flask, request, jsonify, render_template, session, redirect, u
 from aws_services import log_event, aws_status
 BASE=Path(__file__).resolve().parent
 DB=Path(os.getenv("SANTASORTED_DB",BASE/"secret_santa.db"))
-app=Flask(__name__); app.secret_key=os.getenv("FLASK_SECRET_KEY") or "dev-only-change-this-secret-key"
+DB.parent.mkdir(parents=True,exist_ok=True)
+secret=os.getenv("FLASK_SECRET_KEY")
+if not secret and os.getenv("APP_ENV")=="production": raise RuntimeError("Set FLASK_SECRET_KEY in production.")
+app=Flask(__name__); app.secret_key=secret or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE")=="1",MAX_CONTENT_LENGTH=1_000_000)
 @contextmanager
 def conn():
- c=sqlite3.connect(DB);c.row_factory=sqlite3.Row;c.execute("PRAGMA foreign_keys=ON")
- try: yield c
+ c=sqlite3.connect(DB,timeout=15);c.row_factory=sqlite3.Row;c.execute("PRAGMA foreign_keys=ON");c.execute("PRAGMA journal_mode=WAL");c.execute("PRAGMA busy_timeout=15000")
+ try:
+  yield c
+  c.commit()
+ except Exception:
+  c.rollback()
+  raise
  finally: c.close()
 def digest(v):return generate_password_hash(v,method="scrypt")
 def init():
