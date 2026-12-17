@@ -1,84 +1,84 @@
-import pytest
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+_tmp = tempfile.TemporaryDirectory()
+os.environ["SANTASORTED_DB"] = str(Path(_tmp.name) / "secret-santa-tests.db")
+os.environ["FLASK_SECRET_KEY"] = "test-only-secret-key"
 import app as santa
 
 
-@pytest.fixture
-def client(monkeypatch, tmp_path):
-    monkeypatch.setattr(santa, "DB", tmp_path / "secret-santa-test.db")
-    santa.init()
-    santa.app.config.update(TESTING=True, SECRET_KEY="test-secret")
-    return santa.app.test_client()
-
-
-def create_exchange(client):
-    response = client.post("/api/events", json={
-        "name": "Test Exchange",
-        "host": "Organizer",
-        "budget": 500,
-        "password": "organiser-key-123",
-    })
-    assert response.status_code == 201
-    return response.get_json()
-
-
-def test_database_writes_persist(client):
-    event = create_exchange(client)
-    visitor = santa.app.test_client()
-    response = visitor.get(f"/api/events/{event['id']}")
-    assert response.status_code == 200
-    assert response.get_json()["name"] == "Test Exchange"
-
-
-def test_draw_is_private_and_has_no_self_assignments(client):
-    event = create_exchange(client)
-    participants = {}
-    for name in ("Ava", "Ben", "Chris", "Dee"):
-        participant = santa.app.test_client()
-        response = participant.post(f"/api/events/{event['id']}/join", json={
-            "name": name,
-            "pin": "private-passphrase",
+class SecretSantaTests(unittest.TestCase):
+    def setUp(self):
+        self.client = santa.app.test_client()
+        with santa.conn() as db:
+            db.execute("DELETE FROM assignments")
+            db.execute("DELETE FROM participants")
+            db.execute("DELETE FROM events")
+        response = self.client.post("/api/events", json={
+            "name": "Test Exchange",
+            "host": "Organizer",
+            "budget": 500,
+            "password": "organiser-key-123",
         })
-        assert response.status_code == 201
-        participant.put(f"/api/events/{event['id']}/wishlist", json={
-            "wishlist": f"Gift ideas for {name}",
+        self.assertEqual(response.status_code, 201)
+        self.event = response.get_json()
+        self.eid = self.event["id"]
+
+    def test_database_writes_persist(self):
+        guest = santa.app.test_client()
+        response = guest.get(f"/api/events/{self.eid}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["name"], "Test Exchange")
+
+    def test_private_one_time_draw_has_no_self_assignments(self):
+        participants = {}
+        for name in ("Ava", "Ben", "Chris", "Dee"):
+            client = santa.app.test_client()
+            joined = client.post(f"/api/events/{self.eid}/join", json={
+                "name": name, "pin": "private-passphrase"
+            })
+            self.assertEqual(joined.status_code, 201)
+            client.put(f"/api/events/{self.eid}/wishlist", json={
+                "wishlist": f"Gift ideas for {name}"
+            })
+            participants[name] = client
+
+        self.assertEqual(self.client.post(f"/api/events/{self.eid}/draw").status_code, 200)
+        recipients = set()
+        for giver, client in participants.items():
+            response = client.get(f"/api/events/{self.eid}/me")
+            self.assertEqual(response.status_code, 200)
+            recipient = response.get_json()["recipient"]["name"]
+            self.assertNotEqual(giver, recipient)
+            recipients.add(recipient)
+        self.assertEqual(len(recipients), len(participants))
+        self.assertEqual(self.client.post(f"/api/events/{self.eid}/draw").status_code, 409)
+
+    def test_organiser_can_reauthenticate_with_access_key(self):
+        fresh = santa.app.test_client()
+        self.assertFalse(fresh.get(f"/api/events/{self.eid}").get_json()["host"])
+        wrong = fresh.post(f"/api/events/{self.eid}/host-login", json={"token": "wrong"})
+        self.assertEqual(wrong.status_code, 403)
+        login = fresh.post(f"/api/events/{self.eid}/host-login", json={
+            "token": "organiser-key-123"
         })
-        participants[name] = participant
+        self.assertEqual(login.status_code, 200)
+        self.assertTrue(fresh.get(f"/api/events/{self.eid}").get_json()["host"])
 
-    assert client.post(f"/api/events/{event['id']}/draw", json={}).status_code == 200
-    recipients = set()
-    for giver, participant in participants.items():
-        result = participant.get(f"/api/events/{event['id']}/me")
-        assert result.status_code == 200
-        recipient = result.get_json()["recipient"]
-        assert recipient is not None
-        assert recipient["name"] != giver
-        recipients.add(recipient["name"])
-    assert len(recipients) == len(participants)
-    assert client.post(f"/api/events/{event['id']}/draw", json={}).status_code == 409
-
-
-def test_organiser_can_reauthenticate(client):
-    event = create_exchange(client)
-    fresh = santa.app.test_client()
-    assert fresh.get(f"/api/events/{event['id']}").get_json()["host"] is False
-    response = fresh.post(f"/api/events/{event['id']}/host-login", json={
-        "token": "organiser-key-123",
-    })
-    assert response.status_code == 200
-    assert fresh.get(f"/api/events/{event['id']}").get_json()["host"] is True
+    def test_join_is_closed_after_draw(self):
+        for name in ("Ava", "Ben", "Chris"):
+            self.assertEqual(santa.app.test_client().post(
+                f"/api/events/{self.eid}/join",
+                json={"name": name, "pin": "private-passphrase"}
+            ).status_code, 201)
+        self.assertEqual(self.client.post(f"/api/events/{self.eid}/draw").status_code, 200)
+        late = santa.app.test_client().post(f"/api/events/{self.eid}/join", json={
+            "name": "Late", "pin": "private-passphrase"
+        })
+        self.assertEqual(late.status_code, 409)
 
 
-def test_participant_cannot_join_after_draw(client):
-    event = create_exchange(client)
-    for name in ("Ava", "Ben", "Chris"):
-        participant = santa.app.test_client()
-        assert participant.post(f"/api/events/{event['id']}/join", json={
-            "name": name,
-            "pin": "private-passphrase",
-        }).status_code == 201
-    assert client.post(f"/api/events/{event['id']}/draw", json={}).status_code == 200
-    late = santa.app.test_client().post(f"/api/events/{event['id']}/join", json={
-        "name": "Late",
-        "pin": "private-passphrase",
-    })
-    assert late.status_code == 409
+if __name__ == "__main__":
+    unittest.main()
