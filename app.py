@@ -1,202 +1,200 @@
-from __future__ import annotations
-
-import os
-import sqlite3
-from datetime import date, datetime
+import os, sqlite3, csv, io, calendar, logging
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from flask import Flask, jsonify, request, render_template, make_response
+from aws_services import log_event, upload_csv_backup, aws_status
+BASE=Path(__file__).resolve().parent
+DB=Path(os.getenv("CAMPUSSPEND_DB",BASE/"campusspend.db"))
+CATS={"Food","Travel","Hostel","Education","Shopping","Entertainment","Health","Other"}
+PAYMENTS={"UPI","Cash","Card","Bank transfer","Other"}
+app=Flask(__name__)
 
-from flask import Flask, jsonify, render_template, request
-
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = Path(os.getenv("CAMPUSSPEND_DB", BASE_DIR / "campusspend.db"))
-CATEGORIES = {"Food", "Travel", "Hostel", "Education", "Shopping", "Entertainment", "Health", "Other"}
-PAYMENT_METHODS = {"UPI", "Cash", "Card", "Bank transfer", "Other"}
-
-app = Flask(__name__)
-app.config["JSON_SORT_KEYS"] = False
-
-
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db():
-    with get_db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS expenses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                amount REAL NOT NULL CHECK(amount > 0),
-                category TEXT NOT NULL,
-                spent_on TEXT NOT NULL,
-                payment_method TEXT NOT NULL DEFAULT 'UPI',
-                note TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_expenses_spent_on ON expenses(spent_on)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(category)")
-
-
-def expense_dict(row):
-    item = dict(row)
-    item["amount"] = round(float(item["amount"]), 2)
-    return item
-
-
+def db():
+ c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; c.execute("PRAGMA foreign_keys=ON"); return c
+def month_ok(m):
+ try: datetime.strptime(m,"%Y-%m"); return True
+ except (ValueError,TypeError): return False
+def init():
+ with db() as c:
+  c.executescript("""
+  CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY,title TEXT NOT NULL,amount REAL NOT NULL,category TEXT NOT NULL,spent_on TEXT NOT NULL,payment_method TEXT NOT NULL DEFAULT 'UPI',note TEXT NOT NULL DEFAULT '',created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+  CREATE INDEX IF NOT EXISTS ix_exp_date ON expenses(spent_on);
+  CREATE TABLE IF NOT EXISTS budgets(id INTEGER PRIMARY KEY,month TEXT NOT NULL,category TEXT NOT NULL,amount REAL NOT NULL,UNIQUE(month,category));
+  CREATE TABLE IF NOT EXISTS recurring(id INTEGER PRIMARY KEY,title TEXT NOT NULL,amount REAL NOT NULL,category TEXT NOT NULL,payment_method TEXT NOT NULL,day INTEGER NOT NULL,last_recorded TEXT);
+  CREATE TABLE IF NOT EXISTS groups_data(id INTEGER PRIMARY KEY,name TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS members(id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL REFERENCES groups_data(id) ON DELETE CASCADE,name TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS bills(id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL REFERENCES groups_data(id) ON DELETE CASCADE,title TEXT NOT NULL,paid_by TEXT NOT NULL,amount REAL NOT NULL,spent_on TEXT NOT NULL);
+  """)
+def valid_exp(d):
+ try: amt=float(d.get("amount")); datetime.strptime(d.get("spent_on",""),"%Y-%m-%d")
+ except (ValueError,TypeError): return "Enter a valid amount and date."
+ if not d.get("title","").strip() or len(d["title"])>80 or not 0<amt<=1e7 or d.get("category") not in CATS or d.get("payment_method","UPI") not in PAYMENTS: return "Check the expense details."
+ return None
+def item(r):
+ x=dict(r)
+ if "amount" in x: x["amount"]=round(float(x["amount"]),2)
+ return x
 @app.get("/")
-def index():
-    return render_template("index.html")
-
-
+def home(): return render_template("index.html")
 @app.get("/api/expenses")
-def list_expenses():
-    month = request.args.get("month", "")
-    category = request.args.get("category", "")
-    search = request.args.get("search", "").strip()
-    clauses, params = [], []
-    if month:
-        try:
-            datetime.strptime(month, "%Y-%m")
-            clauses.append("substr(spent_on, 1, 7) = ?")
-            params.append(month)
-        except ValueError:
-            return jsonify(error="Month must use YYYY-MM format."), 400
-    if category:
-        clauses.append("category = ?")
-        params.append(category)
-    if search:
-        clauses.append("(title LIKE ? OR note LIKE ?)")
-        params.extend([f"%{search}%", f"%{search}%"])
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
-    with get_db() as conn:
-        rows = conn.execute("SELECT * FROM expenses" + where + " ORDER BY spent_on DESC, id DESC", params).fetchall()
-    return jsonify([expense_dict(row) for row in rows])
-
-
+def expenses():
+ m=request.args.get("month"); cat=request.args.get("category"); q=request.args.get("search","").strip()
+ if m and not month_ok(m): return jsonify(error="Month must be YYYY-MM."),400
+ sql="SELECT * FROM expenses WHERE 1=1"; p=[]
+ if m: sql+=" AND substr(spent_on,1,7)=?"; p.append(m)
+ if cat: sql+=" AND category=?"; p.append(cat)
+ if q: sql+=" AND (title LIKE ? OR note LIKE ?)"; p += ["%"+q+"%","%"+q+"%"]
+ with db() as c: rows=c.execute(sql+" ORDER BY spent_on DESC,id DESC",p).fetchall()
+ return jsonify([item(r) for r in rows])
 @app.post("/api/expenses")
-def create_expense():
-    data = request.get_json(silent=True) or {}
-    error = validate_expense(data)
-    if error:
-        return jsonify(error=error), 400
-    with get_db() as conn:
-        cur = conn.execute(
-            "INSERT INTO expenses (title, amount, category, spent_on, payment_method, note) VALUES (?, ?, ?, ?, ?, ?)",
-            (data["title"].strip(), float(data["amount"]), data["category"], data["spent_on"],
-             data.get("payment_method", "UPI"), data.get("note", "").strip())
-        )
-        row = conn.execute("SELECT * FROM expenses WHERE id = ?", (cur.lastrowid,)).fetchone()
-    return jsonify(expense_dict(row)), 201
-
-
-@app.put("/api/expenses/<int:expense_id>")
-def update_expense(expense_id):
-    data = request.get_json(silent=True) or {}
-    error = validate_expense(data)
-    if error:
-        return jsonify(error=error), 400
-    with get_db() as conn:
-        cur = conn.execute(
-            """UPDATE expenses SET title=?, amount=?, category=?, spent_on=?, payment_method=?, note=?
-               WHERE id=?""",
-            (data["title"].strip(), float(data["amount"]), data["category"], data["spent_on"],
-             data.get("payment_method", "UPI"), data.get("note", "").strip(), expense_id)
-        )
-        if not cur.rowcount:
-            return jsonify(error="Expense not found."), 404
-        row = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
-    return jsonify(expense_dict(row))
-
-
-@app.delete("/api/expenses/<int:expense_id>")
-def delete_expense(expense_id):
-    with get_db() as conn:
-        cur = conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
-    if not cur.rowcount:
-        return jsonify(error="Expense not found."), 404
-    return jsonify(message="Expense deleted.")
-
-
-def validate_expense(data):
-    title = data.get("title")
-    if not isinstance(title, str) or not title.strip() or len(title.strip()) > 80:
-        return "Title is required and must be 80 characters or fewer."
-    try:
-        amount = float(data.get("amount"))
-        if not 0 < amount <= 10_000_000:
-            return "Amount must be greater than zero and no more than ₹1 crore."
-    except (TypeError, ValueError):
-        return "Enter a valid amount."
-    if data.get("category") not in CATEGORIES:
-        return "Choose a valid category."
-    try:
-        datetime.strptime(data.get("spent_on", ""), "%Y-%m-%d")
-    except (TypeError, ValueError):
-        return "Choose a valid expense date."
-    if data.get("payment_method", "UPI") not in PAYMENT_METHODS:
-        return "Choose a valid payment method."
-    if len(str(data.get("note", ""))) > 240:
-        return "Note must be 240 characters or fewer."
-    return None
-
-
+def add_expense():
+ d=request.get_json(silent=True) or {}; err=valid_exp(d)
+ if err:return jsonify(error=err),400
+ with db() as c:
+  cur=c.execute("INSERT INTO expenses(title,amount,category,spent_on,payment_method,note) VALUES(?,?,?,?,?,?)",(d["title"].strip(),float(d["amount"]),d["category"],d["spent_on"],d.get("payment_method","UPI"),d.get("note","").strip()))
+  r=c.execute("SELECT * FROM expenses WHERE id=?",(cur.lastrowid,)).fetchone()
+ log_event("expense.created",{"id":r["id"],"amount":r["amount"],"category":r["category"]})
+ return jsonify(item(r)),201
+@app.put("/api/expenses/<int:i>")
+def edit_expense(i):
+ d=request.get_json(silent=True) or {}; err=valid_exp(d)
+ if err:return jsonify(error=err),400
+ with db() as c:
+  cur=c.execute("UPDATE expenses SET title=?,amount=?,category=?,spent_on=?,payment_method=?,note=? WHERE id=?",(d["title"].strip(),float(d["amount"]),d["category"],d["spent_on"],d.get("payment_method","UPI"),d.get("note","").strip(),i))
+  if not cur.rowcount:return jsonify(error="Expense not found."),404
+  r=c.execute("SELECT * FROM expenses WHERE id=?",(i,)).fetchone()
+ log_event("expense.updated",{"id":i}); return jsonify(item(r))
+@app.delete("/api/expenses/<int:i>")
+def remove_expense(i):
+ with db() as c: cur=c.execute("DELETE FROM expenses WHERE id=?",(i,))
+ if not cur.rowcount:return jsonify(error="Expense not found."),404
+ log_event("expense.deleted",{"id":i}); return jsonify(message="Deleted")
 @app.get("/api/summary")
 def summary():
-    month = request.args.get("month") or date.today().strftime("%Y-%m")
-    try:
-        datetime.strptime(month, "%Y-%m")
-    except ValueError:
-        return jsonify(error="Month must use YYYY-MM format."), 400
-    with get_db() as conn:
-        total = conn.execute(
-            "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE substr(spent_on,1,7)=?", (month,)
-        ).fetchone()[0]
-        count = conn.execute(
-            "SELECT COUNT(*) FROM expenses WHERE substr(spent_on,1,7)=?", (month,)
-        ).fetchone()[0]
-        categories = conn.execute(
-            """SELECT category, SUM(amount) AS total FROM expenses
-               WHERE substr(spent_on,1,7)=? GROUP BY category ORDER BY total DESC""", (month,)
-        ).fetchall()
-        recent = conn.execute(
-            "SELECT * FROM expenses WHERE substr(spent_on,1,7)=? ORDER BY spent_on DESC, id DESC LIMIT 5",
-            (month,)
-        ).fetchall()
-        daily = conn.execute(
-            """SELECT spent_on AS day, SUM(amount) AS total FROM expenses
-               WHERE substr(spent_on,1,7)=? GROUP BY spent_on ORDER BY spent_on""", (month,)
-        ).fetchall()
-    return jsonify({
-        "month": month, "total": round(float(total), 2), "count": count,
-        "average": round(float(total) / count, 2) if count else 0,
-        "categories": [{"category": r["category"], "total": round(float(r["total"]), 2)} for r in categories],
-        "recent": [expense_dict(r) for r in recent],
-        "daily": [{"day": r["day"], "total": round(float(r["total"]), 2)} for r in daily],
-    })
-
-
+ m=request.args.get("month") or date.today().strftime("%Y-%m")
+ if not month_ok(m):return jsonify(error="Month must be YYYY-MM."),400
+ prev=(datetime.strptime(m+"-01","%Y-%m-%d").date()-timedelta(days=1)).strftime("%Y-%m")
+ with db() as c:
+  total=c.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE substr(spent_on,1,7)=?",(m,)).fetchone()[0]
+  count=c.execute("SELECT COUNT(*) FROM expenses WHERE substr(spent_on,1,7)=?",(m,)).fetchone()[0]
+  cats=c.execute("SELECT category,SUM(amount) total FROM expenses WHERE substr(spent_on,1,7)=? GROUP BY category ORDER BY total DESC",(m,)).fetchall()
+  daily=c.execute("SELECT spent_on day,SUM(amount) total FROM expenses WHERE substr(spent_on,1,7)=? GROUP BY spent_on ORDER BY spent_on",(m,)).fetchall()
+  old=c.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE substr(spent_on,1,7)=?",(prev,)).fetchone()[0]
+ return jsonify(month=m,total=round(total,2),count=count,average=round(total/count,2) if count else 0,previous_total=round(old,2),categories=[dict(category=x["category"],total=round(x["total"],2)) for x in cats],daily=[dict(day=x["day"],total=round(x["total"],2)) for x in daily])
+@app.get("/api/budgets")
+def budgets():
+ m=request.args.get("month") or date.today().strftime("%Y-%m")
+ if not month_ok(m):return jsonify(error="Month must be YYYY-MM."),400
+ with db() as c:
+  bs=c.execute("SELECT * FROM budgets WHERE month=? ORDER BY category",(m,)).fetchall()
+  totals={r["category"]:r["spent"] for r in c.execute("SELECT category,SUM(amount) spent FROM expenses WHERE substr(spent_on,1,7)=? GROUP BY category",(m,))}
+  overall=c.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE substr(spent_on,1,7)=?",(m,)).fetchone()[0]
+ out=[]
+ for b in bs:
+  used=float(overall) if b["category"]=="Overall" else float(totals.get(b["category"],0)); limit=float(b["amount"]); pct=used/limit*100
+  out.append(dict(id=b["id"],category=b["category"],amount=limit,spent=round(used,2),remaining=round(limit-used,2),percent=round(pct,1),status="over" if pct>=100 else "warning" if pct>=80 else "ok"))
+ return jsonify(out)
+@app.post("/api/budgets")
+def save_budget():
+ d=request.get_json(silent=True) or {}; m=d.get("month"); cat=d.get("category","Overall")
+ try: amt=float(d.get("amount"))
+ except (ValueError,TypeError):return jsonify(error="Enter a valid budget amount."),400
+ if not month_ok(m) or cat not in CATS|{"Overall"} or not 0<amt<=1e8:return jsonify(error="Invalid month, category, or amount."),400
+ with db() as c:c.execute("INSERT INTO budgets(month,category,amount) VALUES(?,?,?) ON CONFLICT(month,category) DO UPDATE SET amount=excluded.amount",(m,cat,amt))
+ log_event("budget.saved",{"month":m,"category":cat,"amount":amt});return jsonify(message="Budget saved"),201
+@app.delete("/api/budgets/<int:i>")
+def del_budget(i):
+ with db() as c:cur=c.execute("DELETE FROM budgets WHERE id=?",(i,))
+ if not cur.rowcount:return jsonify(error="Budget not found."),404
+ return jsonify(message="Deleted")
+@app.get("/api/recurring")
+def get_recurring():
+ with db() as c:rows=c.execute("SELECT * FROM recurring ORDER BY day,title").fetchall()
+ return jsonify([dict(r) for r in rows])
+@app.post("/api/recurring")
+def add_recurring():
+ d=request.get_json(silent=True) or {}
+ try:amt=float(d["amount"]);day=int(d["day"])
+ except (ValueError,TypeError,KeyError):return jsonify(error="Enter a valid amount and day."),400
+ if not d.get("title","").strip() or amt<=0 or day<1 or day>31 or d.get("category") not in CATS or d.get("payment_method","UPI") not in PAYMENTS:return jsonify(error="Invalid recurring expense."),400
+ with db() as c:cur=c.execute("INSERT INTO recurring(title,amount,category,payment_method,day) VALUES(?,?,?,?,?)",(d["title"].strip(),amt,d["category"],d.get("payment_method","UPI"),day));r=c.execute("SELECT * FROM recurring WHERE id=?",(cur.lastrowid,)).fetchone()
+ return jsonify(dict(r)),201
+@app.post("/api/recurring/<int:i>/record")
+def record_recurring(i):
+ d=request.get_json(silent=True) or {};m=d.get("month") or date.today().strftime("%Y-%m")
+ if not month_ok(m):return jsonify(error="Invalid month."),400
+ with db() as c:
+  r=c.execute("SELECT * FROM recurring WHERE id=?",(i,)).fetchone()
+  if not r:return jsonify(error="Recurring item not found."),404
+  if r["last_recorded"]==m:return jsonify(error="Already recorded for this month."),409
+  y,mo=map(int,m.split("-"));day=min(r["day"],calendar.monthrange(y,mo)[1]);spent=f"{m}-{day:02d}"
+  cur=c.execute("INSERT INTO expenses(title,amount,category,spent_on,payment_method,note) VALUES(?,?,?,?,?,?)",(r["title"],r["amount"],r["category"],spent,r["payment_method"],"Recurring expense"))
+  c.execute("UPDATE recurring SET last_recorded=? WHERE id=?",(m,i));out=c.execute("SELECT * FROM expenses WHERE id=?",(cur.lastrowid,)).fetchone()
+ log_event("recurring.recorded",{"id":i,"month":m});return jsonify(item(out)),201
+@app.delete("/api/recurring/<int:i>")
+def del_recurring(i):
+ with db() as c:cur=c.execute("DELETE FROM recurring WHERE id=?",(i,))
+ if not cur.rowcount:return jsonify(error="Not found."),404
+ return jsonify(message="Deleted")
+@app.get("/api/groups")
+def get_groups():
+ with db() as c:
+  gs=c.execute("SELECT * FROM groups_data ORDER BY id DESC").fetchall();out=[]
+  for g in gs:
+   members=[x["name"] for x in c.execute("SELECT name FROM members WHERE group_id=?",(g["id"],))]
+   bills=[dict(x) for x in c.execute("SELECT * FROM bills WHERE group_id=? ORDER BY id DESC",(g["id"],))]
+   out.append(dict(id=g["id"],name=g["name"],members=members,bills=bills))
+ return jsonify(out)
+@app.post("/api/groups")
+def add_group():
+ d=request.get_json(silent=True) or {};name=str(d.get("name","")).strip();members=[str(x).strip() for x in d.get("members",[]) if str(x).strip()]
+ if not name or len(members)<2 or len(members)>20 or len({x.lower() for x in members})!=len(members):return jsonify(error="Enter a group name and 2–20 unique members."),400
+ with db() as c:
+  cur=c.execute("INSERT INTO groups_data(name) VALUES(?)",(name,));gid=cur.lastrowid;c.executemany("INSERT INTO members(group_id,name) VALUES(?,?)",[(gid,x) for x in members])
+ return jsonify(id=gid,name=name,members=members,bills=[]),201
+@app.post("/api/groups/<int:i>/bills")
+def add_bill(i):
+ d=request.get_json(silent=True) or {}
+ try:amt=float(d["amount"]);spent=d.get("spent_on") or date.today().isoformat();datetime.strptime(spent,"%Y-%m-%d")
+ except (ValueError,TypeError,KeyError):return jsonify(error="Invalid bill amount or date."),400
+ with db() as c:
+  names=[x["name"] for x in c.execute("SELECT name FROM members WHERE group_id=?",(i,))]
+  if not names:return jsonify(error="Group not found."),404
+  if d.get("paid_by") not in names or not d.get("title","").strip() or amt<=0:return jsonify(error="Invalid title, payer, or amount."),400
+  cur=c.execute("INSERT INTO bills(group_id,title,paid_by,amount,spent_on) VALUES(?,?,?,?,?)",(i,d["title"].strip(),d["paid_by"],amt,spent))
+  c.execute("INSERT INTO expenses(title,amount,category,spent_on,payment_method,note) VALUES(?,?,?,?,?,?)",("Shared: "+d["title"],amt,"Other",spent,"Other","Group bill paid by "+d["paid_by"]))
+  bill=c.execute("SELECT * FROM bills WHERE id=?",(cur.lastrowid,)).fetchone()
+ return jsonify(dict(bill)),201
+@app.get("/api/groups/<int:i>/balances")
+def balances(i):
+ with db() as c:
+  names=[x["name"] for x in c.execute("SELECT name FROM members WHERE group_id=?",(i,))]
+  if not names:return jsonify(error="Group not found."),404
+  paid={n:0.0 for n in names}
+  for b in c.execute("SELECT paid_by,amount FROM bills WHERE group_id=?",(i,)):paid[b["paid_by"]]+=b["amount"]
+ total=sum(paid.values());share=total/len(names)
+ return jsonify(total=round(total,2),per_person=round(share,2),balances=[dict(name=n,paid=round(paid[n],2),share=round(share,2),balance=round(paid[n]-share,2)) for n in names])
+def csv_text(m):
+ with db() as c:rows=c.execute("SELECT title,amount,category,spent_on,payment_method,note FROM expenses WHERE substr(spent_on,1,7)=? ORDER BY spent_on",(m,)).fetchall()
+ s=io.StringIO();w=csv.writer(s);w.writerow(["Title","Amount INR","Category","Date","Payment","Note"]);w.writerows([tuple(r) for r in rows]);return s.getvalue()
+@app.get("/api/export.csv")
+def export_csv():
+ m=request.args.get("month") or date.today().strftime("%Y-%m")
+ if not month_ok(m):return jsonify(error="Invalid month."),400
+ res=make_response("\ufeff"+csv_text(m));res.headers["Content-Type"]="text/csv; charset=utf-8";res.headers["Content-Disposition"]=f'attachment; filename="campusspend-{m}.csv"';return res
+@app.post("/api/export/s3")
+def export_s3():
+ d=request.get_json(silent=True) or {};m=d.get("month") or date.today().strftime("%Y-%m")
+ if not month_ok(m):return jsonify(error="Invalid month."),400
+ result=upload_csv_backup(m,csv_text(m))
+ if not result["ok"]:return jsonify(error=result["message"]),503
+ log_event("export.s3_uploaded",{"month":m,"key":result["key"]});return jsonify(message="Uploaded CSV backup to S3.",key=result["key"])
+@app.get("/api/cloud/status")
+def cloud():return jsonify(aws_status())
 @app.post("/api/demo-data")
-def add_demo_data():
-    today = date.today()
-    examples = [
-        ("Campus lunch", 120, "Food", today.isoformat(), "UPI", "Lunch at the campus canteen"),
-        ("Metro / bus", 65, "Travel", today.isoformat(), "UPI", "Daily commute"),
-        ("Notebook and pens", 180, "Education", today.replace(day=max(1, today.day - 2)).isoformat(), "Cash", "Semester supplies"),
-        ("Weekend groceries", 340, "Food", today.replace(day=max(1, today.day - 4)).isoformat(), "Card", "Shared groceries"),
-        ("Hostel laundry", 90, "Hostel", today.replace(day=max(1, today.day - 6)).isoformat(), "UPI", "Laundry"),
-    ]
-    with get_db() as conn:
-        conn.executemany(
-            "INSERT INTO expenses (title, amount, category, spent_on, payment_method, note) VALUES (?, ?, ?, ?, ?, ?)",
-            examples
-        )
-    return jsonify(message="Demo expenses added.", added=len(examples)), 201
-
-
-init_db()
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=os.getenv("FLASK_DEBUG") == "1")
+def demo():
+ d=date.today();examples=[("Campus lunch",120,"Food",d.isoformat(),"UPI","Campus canteen"),("Metro / bus",65,"Travel",d.isoformat(),"UPI","Commute"),("Notebook",180,"Education",d.isoformat(),"Cash","Stationery"),("Groceries",340,"Food",d.isoformat(),"Card","Shared groceries"),("Laundry",90,"Hostel",d.isoformat(),"UPI","Hostel laundry")]
+ with db() as c:c.executemany("INSERT INTO expenses(title,amount,category,spent_on,payment_method,note) VALUES(?,?,?,?,?,?)",examples)
+ return jsonify(message="Sample expenses added.",added=len(examples)),201
+init()
+if __name__=="__main__":app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")),debug=os.getenv("FLASK_DEBUG")=="1")

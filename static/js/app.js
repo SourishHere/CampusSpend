@@ -1,152 +1,30 @@
-const $ = (selector) => document.querySelector(selector);
-const money = (value) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(Number(value || 0));
-const today = new Date();
-const currentMonth = today.toISOString().slice(0, 7);
-let editingId = null;
-let dailyChart = null;
-let categoryChart = null;
-let allExpenses = [];
-
-const palette = ["#7668e8", "#f0a66e", "#63b998", "#6aa6dc", "#d986a1", "#e0bd63", "#65b8b8", "#9ba6b8"];
-const categoryClass = (category) => String(category).toLowerCase().replace(/[^a-z]/g, "");
-
-function showToast(message) {
-  const toast = $("#toast");
-  toast.textContent = message;
-  toast.classList.add("show");
-  clearTimeout(showToast.timer);
-  showToast.timer = setTimeout(() => toast.classList.remove("show"), 2600);
-}
-async function api(url, options = {}) {
-  const response = await fetch(url, { headers: { "Content-Type": "application/json" }, ...options });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Something went wrong.");
-  return data;
-}
-function selectedMonth() { return $("#monthPicker").value || currentMonth; }
-function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
-}
-function setToday() {
-  $("#todayLabel").textContent = new Intl.DateTimeFormat("en-IN", { weekday: "short", day: "numeric", month: "short" }).format(today);
-  $("#monthPicker").value = currentMonth;
-}
-async function refresh() {
-  const month = selectedMonth();
-  const [summary, expenses] = await Promise.all([
-    api(`/api/summary?month=${encodeURIComponent(month)}`),
-    api(`/api/expenses?month=${encodeURIComponent(month)}`)
-  ]);
-  allExpenses = expenses;
-  $("#totalSpent").textContent = money(summary.total);
-  $("#transactionCount").textContent = summary.count;
-  $("#averageSpend").textContent = money(summary.average);
-  $("#monthCaption").textContent = new Date(month + "-02T00:00:00").toLocaleDateString("en-IN", { month: "long", year: "numeric" });
-  $("#topCategory").textContent = summary.categories[0]?.category || "—";
-  $("#topCategoryAmount").textContent = summary.categories[0] ? money(summary.categories[0].total) + " spent" : "No expenses yet";
-  $("#categoryTotal").textContent = money(summary.total);
-  renderDailyChart(summary.daily);
-  renderCategoryChart(summary.categories);
-  renderLegend(summary.categories);
-  renderExpenses(expenses);
-}
-function renderDailyChart(items) {
-  const empty = $("#dailyEmpty");
-  empty.style.display = items.length ? "none" : "flex";
-  if (dailyChart) dailyChart.destroy();
-  dailyChart = new Chart($("#dailyChart"), {
-    type: "line",
-    data: { labels: items.map(x => new Date(x.day + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" })), datasets: [{ data: items.map(x => x.total), borderColor: "#7566e8", backgroundColor: "rgba(117,102,232,.10)", fill: true, tension: .38, borderWidth: 2, pointRadius: 3, pointBackgroundColor: "#7566e8" }] },
-    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { callbacks: { label: ctx => money(ctx.raw) } } }, scales: { x: { grid: { display: false }, ticks: { color: "#9aa3b2", maxTicksLimit: 7, font: { size: 9 } }, border: { display: false } }, y: { beginAtZero: true, grid: { color: "rgba(145,155,175,.12)" }, ticks: { color: "#9aa3b2", font: { size: 9 }, callback: value => "₹" + value }, border: { display: false } } } }
-  });
-}
-function renderCategoryChart(items) {
-  if (categoryChart) categoryChart.destroy();
-  categoryChart = new Chart($("#categoryChart"), {
-    type: "doughnut",
-    data: { labels: items.map(x => x.category), datasets: [{ data: items.map(x => x.total), backgroundColor: palette, borderWidth: 0, hoverOffset: 4 }] },
-    options: { responsive: true, maintainAspectRatio: false, cutout: "76%", plugins: { legend: { display: false }, tooltip: { callbacks: { label: ctx => ctx.label + ": " + money(ctx.raw) } } } }
-  });
-}
-function renderLegend(items) {
-  $("#categoryLegend").innerHTML = items.length ? items.map((item, i) => `<div class="legend-item"><span class="legend-dot" style="background:${palette[i % palette.length]}"></span><span>${escapeHtml(item.category)}</span><strong>${money(item.total)}</strong></div>`).join("") : '<div class="empty-legend">Category breakdown will appear here.</div>';
-}
-function renderExpenses(items) {
-  const query = $("#searchInput").value.trim().toLowerCase();
-  const category = $("#categoryFilter").value;
-  const filtered = items.filter(item => (!category || item.category === category) && (!query || (item.title + " " + item.note).toLowerCase().includes(query)));
-  $("#resultCount").textContent = `Showing ${filtered.length} transaction${filtered.length === 1 ? "" : "s"}`;
-  $("#expenseRows").innerHTML = filtered.length ? filtered.slice(0, 50).map(item => `
-    <tr><td>${escapeHtml(item.title)}${item.note ? `<div style="font-size:9px;color:#a0a8b6;font-weight:400;margin-top:3px">${escapeHtml(item.note)}</div>` : ""}</td>
-    <td><span class="category-tag ${categoryClass(item.category)}">${escapeHtml(item.category)}</span></td>
-    <td>${new Date(item.spent_on + "T00:00:00").toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}</td>
-    <td>${escapeHtml(item.payment_method)}</td><td class="amount">${money(item.amount)}</td>
-    <td><div class="row-actions"><button data-edit="${item.id}" aria-label="Edit ${escapeHtml(item.title)}" title="Edit">✎</button><button data-delete="${item.id}" aria-label="Delete ${escapeHtml(item.title)}" title="Delete">×</button></div></td></tr>`).join("") : '<tr><td colspan="6" class="table-empty">No matching expenses. Try another filter or add an expense.</td></tr>';
-}
-function openModal(item = null) {
-  editingId = item?.id ?? null;
-  const form = $("#expenseForm");
-  form.reset();
-  form.elements.spent_on.value = item?.spent_on || today.toISOString().slice(0, 10);
-  if (item) {
-    form.elements.title.value = item.title;
-    form.elements.amount.value = item.amount;
-    form.elements.category.value = item.category;
-    form.elements.payment_method.value = item.payment_method;
-    form.elements.note.value = item.note || "";
-  }
-  $("#modalTitle").textContent = item ? "Edit expense" : "Add an expense";
-  $("#saveExpense").innerHTML = item ? "Update expense <span>→</span>" : "Save expense <span>→</span>";
-  $("#formError").textContent = "";
-  $("#expenseModal").classList.add("open");
-  $("#expenseModal").setAttribute("aria-hidden", "false");
-  setTimeout(() => form.elements.title.focus(), 50);
-}
-function closeModal() {
-  $("#expenseModal").classList.remove("open");
-  $("#expenseModal").setAttribute("aria-hidden", "true");
-  editingId = null;
-}
-$("#addExpenseTop").addEventListener("click", () => openModal());
-$("#closeModal").addEventListener("click", closeModal);
-$("#cancelModal").addEventListener("click", closeModal);
-$("#expenseModal").addEventListener("click", event => { if (event.target === $("#expenseModal")) closeModal(); });
-document.addEventListener("keydown", event => { if (event.key === "Escape") closeModal(); });
-$("#expenseForm").addEventListener("submit", async event => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const data = Object.fromEntries(new FormData(form).entries());
-  data.amount = Number(data.amount);
-  try {
-    await api(editingId ? `/api/expenses/${editingId}` : "/api/expenses", { method: editingId ? "PUT" : "POST", body: JSON.stringify(data) });
-    closeModal();
-    await refresh();
-    showToast(editingId ? "Expense updated." : "Expense added.");
-  } catch (error) { $("#formError").textContent = error.message; }
-});
-$("#expenseRows").addEventListener("click", async event => {
-  const editButton = event.target.closest("[data-edit]");
-  const deleteButton = event.target.closest("[data-delete]");
-  if (editButton) {
-    const item = allExpenses.find(x => x.id === Number(editButton.dataset.edit));
-    if (item) openModal(item);
-  }
-  if (deleteButton) {
-    const id = Number(deleteButton.dataset.delete);
-    if (!confirm("Delete this expense? This cannot be undone.")) return;
-    try { await api(`/api/expenses/${id}`, { method: "DELETE" }); await refresh(); showToast("Expense deleted."); }
-    catch (error) { showToast(error.message); }
-  }
-});
-$("#monthPicker").addEventListener("change", refresh);
-$("#categoryFilter").addEventListener("change", () => renderExpenses(allExpenses));
-$("#searchInput").addEventListener("input", () => renderExpenses(allExpenses));
-$("#viewAllButton").addEventListener("click", () => { $("#searchInput").value = ""; $("#categoryFilter").value = ""; renderExpenses(allExpenses); $("#transactions").scrollIntoView({ behavior: "smooth" }); });
-$("#loadDemo").addEventListener("click", async () => {
-  try { await api("/api/demo-data", { method: "POST" }); await refresh(); showToast("Sample expenses added."); }
-  catch (error) { showToast(error.message); }
-});
-$("#themeToggle").addEventListener("click", () => { document.body.classList.toggle("dark"); localStorage.setItem("campusspend-theme", document.body.classList.contains("dark") ? "dark" : "light"); });
-if (localStorage.getItem("campusspend-theme") === "dark") document.body.classList.add("dark");
-setToday();
-refresh().catch(error => showToast(error.message));
+const $=s=>document.querySelector(s), money=n=>new Intl.NumberFormat("en-IN",{style:"currency",currency:"INR",maximumFractionDigits:0}).format(Number(n||0)), today=new Date(), currentMonth=today.toISOString().slice(0,7);
+let editing=null,expenses=[],daily=null,donut=null;
+const palette=["#7668e8","#f0a66e","#63b998","#6aa6dc","#d986a1","#e0bd63","#65b8b8","#9ba6b8"];
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function toast(s){const e=$("#toast");e.textContent=s;e.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove("show"),3000);}
+async function api(url,opt={}){const r=await fetch(url,{headers:{"Content-Type":"application/json"},...opt}),d=await r.json();if(!r.ok)throw Error(d.error||"Request failed");return d;}
+const month=()=>$("#monthPicker").value||currentMonth;
+async function refresh(){const m=month(),[s,x]=await Promise.all([api("/api/summary?month="+m),api("/api/expenses?month="+m)]);expenses=x;$("#totalSpent").textContent=money(s.total);$("#transactionCount").textContent=s.count;$("#averageSpend").textContent=money(s.average);$("#monthCaption").textContent=m;$("#topCategory").textContent=s.categories[0]?.category||"—";$("#topCategoryAmount").textContent=s.categories[0]?money(s.categories[0].total)+" spent":"No expenses yet";$("#categoryTotal").textContent=money(s.total);if(daily)daily.destroy();daily=new Chart($("#dailyChart"),{type:"line",data:{labels:s.daily.map(x=>x.day.slice(5)),datasets:[{data:s.daily.map(x=>x.total),borderColor:"#7566e8",backgroundColor:"rgba(117,102,232,.12)",fill:true,tension:.35}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}}}});if(donut)donut.destroy();donut=new Chart($("#categoryChart"),{type:"doughnut",data:{labels:s.categories.map(x=>x.category),datasets:[{data:s.categories.map(x=>x.total),backgroundColor:palette,borderWidth:0}]},options:{responsive:true,maintainAspectRatio:false,cutout:"72%",plugins:{legend:{display:false}}}});$("#categoryLegend").innerHTML=s.categories.map((x,i)=>'<div class="legend-item"><i style="background:'+palette[i%palette.length]+'"></i>'+esc(x.category)+'<b>'+money(x.total)+'</b></div>').join("");renderExpenses();$("#csvExport").href="/api/export.csv?month="+m;await Promise.all([loadBudgets(),loadRecurring(),loadGroups()]);}
+function renderExpenses(){const q=$("#searchInput").value.toLowerCase(),cat=$("#categoryFilter").value;const a=expenses.filter(x=>(!cat||x.category===cat)&&(!q||(x.title+" "+x.note).toLowerCase().includes(q)));$("#resultCount").textContent="Showing "+a.length+" transactions";$("#expenseRows").innerHTML=a.map(x=>'<tr><td>'+esc(x.title)+'<small>'+esc(x.note)+'</small></td><td>'+esc(x.category)+'</td><td>'+esc(x.spent_on)+'</td><td>'+esc(x.payment_method)+'</td><td class="amount">'+money(x.amount)+'</td><td><button data-edit="'+x.id+'">Edit</button> <button data-del="'+x.id+'">×</button></td></tr>').join("")||'<tr><td colspan="6" class="table-empty">No expenses yet.</td></tr>';}
+function openModal(x){editing=x?.id||null;const f=$("#expenseForm");f.reset();f.elements.spent_on.value=x?.spent_on||today.toISOString().slice(0,10);if(x){for(const k of ["title","amount","category","payment_method","note"])f.elements[k].value=x[k]||"";}$("#modalTitle").textContent=x?"Edit expense":"Add expense";$("#expenseModal").classList.add("open");}
+function closeModal(){$("#expenseModal").classList.remove("open");editing=null;}
+$("#addExpenseTop").onclick=()=>openModal();$("#closeModal").onclick=closeModal;$("#cancelModal").onclick=closeModal;
+$("#expenseForm").onsubmit=async e=>{e.preventDefault();const f=e.currentTarget,d=Object.fromEntries(new FormData(f));d.amount=Number(d.amount);const id=editing;try{await api(id?"/api/expenses/"+id:"/api/expenses",{method:id?"PUT":"POST",body:JSON.stringify(d)});closeModal();await refresh();toast("Expense saved.");}catch(x){$("#formError").textContent=x.message;}};
+$("#expenseRows").onclick=async e=>{const ed=e.target.closest("[data-edit]"),del=e.target.closest("[data-del]");if(ed)openModal(expenses.find(x=>x.id===Number(ed.dataset.edit)));if(del&&confirm("Delete this expense?")){try{await api("/api/expenses/"+del.dataset.del,{method:"DELETE"});await refresh();toast("Deleted.");}catch(x){toast(x.message);}}};
+$("#monthPicker").onchange=refresh;$("#searchInput").oninput=renderExpenses;$("#categoryFilter").onchange=renderExpenses;
+$("#loadDemo").onclick=async()=>{try{await api("/api/demo-data",{method:"POST"});await refresh();toast("Sample data added.");}catch(e){toast(e.message);}};
+$("#themeToggle").onclick=()=>{document.body.classList.toggle("dark");localStorage.setItem("cs-theme",document.body.classList.contains("dark")?"dark":"light");};if(localStorage.getItem("cs-theme")==="dark")document.body.classList.add("dark");
+async function loadBudgets(){const a=await api("/api/budgets?month="+month());$("#budgetList").innerHTML=a.map(x=>'<div class="budget-item"><div class="budget-meta"><b>'+esc(x.category)+'</b><span>'+money(x.spent)+' / '+money(x.amount)+'</span></div><div class="progress-track"><i class="'+x.status+'" style="width:'+Math.min(100,x.percent)+'%"></i></div><div class="budget-foot">'+(x.status==="over"?"Over budget":x.status==="warning"?"80%+ used":money(Math.max(0,x.remaining))+" remaining")+' <button data-bdel="'+x.id+'">Remove</button></div></div>').join("")||'<p class="muted-note">No budgets set for this month.</p>';if(a.some(x=>x.status!=="ok"))toast("Budget alert: check your limits.");}
+$("#budgetForm").onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(e.currentTarget));d.month=month();d.amount=Number(d.amount);try{await api("/api/budgets",{method:"POST",body:JSON.stringify(d)});e.currentTarget.reset();await loadBudgets();toast("Budget saved.");}catch(x){toast(x.message);}};
+$("#budgetList").onclick=async e=>{const b=e.target.closest("[data-bdel]");if(b){await api("/api/budgets/"+b.dataset.bdel,{method:"DELETE"});loadBudgets();}};
+async function loadRecurring(){const a=await api("/api/recurring");$("#recurringList").innerHTML=a.map(x=>'<div class="recurring-item"><span><b>'+esc(x.title)+'</b><small>'+esc(x.category)+' · day '+x.day+' · '+money(x.amount)+'</small></span><button data-record="'+x.id+'" '+(x.last_recorded===month()?"disabled":"")+'>'+(x.last_recorded===month()?"Recorded":"Record this month")+'</button> <button data-rdel="'+x.id+'">×</button></div>').join("")||'<p class="muted-note">No recurring items.</p>';}
+$("#recurringForm").onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(e.currentTarget));d.amount=Number(d.amount);d.day=Number(d.day);try{await api("/api/recurring",{method:"POST",body:JSON.stringify(d)});e.currentTarget.reset();await loadRecurring();toast("Recurring item saved.");}catch(x){toast(x.message);}};
+$("#recurringList").onclick=async e=>{const r=e.target.closest("[data-record]"),d=e.target.closest("[data-rdel]");try{if(r){await api("/api/recurring/"+r.dataset.record+"/record",{method:"POST",body:JSON.stringify({month:month()})});await refresh();toast("Expense recorded.");}if(d){await api("/api/recurring/"+d.dataset.rdel,{method:"DELETE"});loadRecurring();}}catch(x){toast(x.message);}};
+async function loadGroups(){const a=await api("/api/groups");$("#groupList").innerHTML=a.map(g=>'<article class="group-card"><div class="group-head"><b>'+esc(g.name)+'</b><span>'+g.members.map(esc).join(" · ")+'</span><button data-bal="'+g.id+'">Balances</button></div><form data-bill="'+g.id+'" class="inline-form"><input name="title" placeholder="Bill name" required><input name="amount" type="number" min=".01" step=".01" placeholder="Amount" required><select name="paid_by">'+g.members.map(m=>'<option>'+esc(m)+'</option>').join("")+'</select><button class="primary-button">Add bill</button></form><div id="bal-'+g.id+'"></div></article>').join("")||'<p class="muted-note">Create a group to split a bill.</p>';}
+$("#groupForm").onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(e.currentTarget));d.members=d.members.split(",").map(x=>x.trim());try{await api("/api/groups",{method:"POST",body:JSON.stringify(d)});e.currentTarget.reset();loadGroups();toast("Group created.");}catch(x){toast(x.message);}};
+$("#groupList").onsubmit=async e=>{const f=e.target.closest("[data-bill]");if(!f)return;e.preventDefault();const d=Object.fromEntries(new FormData(f));d.amount=Number(d.amount);d.spent_on=today.toISOString().slice(0,10);try{await api("/api/groups/"+f.dataset.bill+"/bills",{method:"POST",body:JSON.stringify(d)});await refresh();toast("Bill recorded.");}catch(x){toast(x.message);}};
+$("#groupList").onclick=async e=>{const b=e.target.closest("[data-bal]");if(!b)return;const d=await api("/api/groups/"+b.dataset.bal+"/balances");$("#bal-"+b.dataset.bal).innerHTML="<p>Total "+money(d.total)+" · "+money(d.per_person)+" each</p>"+d.balances.map(x=>'<div class="balance-row">'+esc(x.name)+' · paid '+money(x.paid)+' · <b class="'+(x.balance>=0?"credit":"debit")+'">'+(x.balance>=0?"+":"")+money(x.balance)+'</b></div>').join("");};
+$("#s3Export").onclick=async()=>{try{const d=await api("/api/export/s3",{method:"POST",body:JSON.stringify({month:month()})});toast(d.message+" "+d.key);}catch(x){toast(x.message);}};
+async function cloud(){try{const d=await api("/api/cloud/status");$("#cloudStatus").textContent=d.configured?"AWS variables configured · try S3 backup to verify permissions.":"AWS not configured. Set AWS_REGION, AWS_S3_BUCKET and AWS_DDB_TABLE.";}catch(e){$("#cloudStatus").textContent="AWS status unavailable.";}}
+$("#todayLabel").textContent=today.toLocaleDateString("en-IN",{weekday:"short",day:"numeric",month:"short"});$("#monthPicker").value=currentMonth;refresh().catch(e=>toast(e.message));cloud();
