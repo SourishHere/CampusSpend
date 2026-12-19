@@ -1,0 +1,35 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      APP_ENV: development
+      FLASK_SECRET_KEY: "${FLASK_SECRET_KEY:-dev-change-me-before-production}"
+      STORAGE_BACKEND: "${STORAGE_BACKEND:-sqlite}"
+      SANTASORTED_DB: /data/secret_santa.db
+      AWS_REGION: "${AWS_REGION:-ap-south-1}"
+      AWS_DDB_TABLE: "${AWS_DDB_TABLE:-}"
+      AWS_ENDPOINT_URL: "${AWS_ENDPOINT_URL:-}"
+      SES_FROM_EMAIL: "${SES_FROM_EMAIL:-}"
+      AWS_BEDROCK_MODEL_ID: "${AWS_BEDROCK_MODEL_ID:-}"
+    volumes:
+      - santa_data:/data
+    restart: unless-stopped
+
+  # Optional LocalStack profile to test real DynamoDB single-table transactions locally:
+  #   docker compose --profile aws-local up --build
+  localstack:
+    image: localstack/localstack:3.8
+    profiles: ["aws-local"]
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: dynamodb
+      DEFAULT_REGION: ap-south-1
+    volumes:
+      - localstack_data:/var/lib/localstack
+
+volumes:
+  santa_data:
+  localstack_data:

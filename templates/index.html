@@ -1,6 +1,241 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#10251d"><meta name="description" content="A private, simple Secret Santa organiser for your friends, class or team."><title>Secret Santa, Sorted — Make gifting magical</title><link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@600;700;800&display=swap" rel="stylesheet"><link rel="stylesheet" href="{{ url_for('static',filename='css/style.css') }}"></head>
-<body><div class="snow" aria-hidden="true">✦　·　✧　·　✦　·　✧　·　✦　·　✧　·　✦</div><header class="top"><a class="brand" href="/"><span class="brand-icon">✳</span> secret santa<span>, sorted.</span></a><span class="season">A LITTLE MAGIC, A LOT OF JOY</span></header><main class="wrap"><section class="hero"><div class="hero-copy"><div class="kicker"><i></i> THE GIFT OF GIVING, MADE SIMPLE</div><h1>Make it merry.<br><em>Keep it a secret.</em></h1><p>Bring your people together for a little festive magic. Create a gift exchange, share wishlists, and let the secret assignments begin.</p><div class="hero-actions"><a class="button gold" href="#create">＋ Create an exchange</a><a class="text-link" href="#join">I have an invite code <span>→</span></a></div><div class="trust"><span>✦ Private assignments</span><span>✦ Personal wishlists</span><span>✦ No awkward redraws</span></div></div><div class="hero-art"><div class="art-glow"></div><div class="gift gift-back"></div><div class="gift gift-front"><div class="ribbon-v"></div><div class="ribbon-h"></div><div class="bow">〰</div></div><div class="spark s1">✧</div><div class="spark s2">✦</div><div class="spark s3">✧</div><div class="art-note">the best gifts<br>are thoughtful ones.</div></div></section><section class="steps"><div><b>01</b><strong>Gather your people</strong><span>Create a group and invite everyone.</span></div><div><b>02</b><strong>Make a wishlist</strong><span>Share a few hints for your Santa.</span></div><div><b>03</b><strong>Reveal the magic</strong><span>Privately discover who you're gifting.</span></div></section>
-<section class="workspace"><div class="section-intro"><div class="kicker">LET'S GET FESTIVE</div><h2>Your exchange starts here.</h2><p>Organise a new exchange or join one your friend created.</p></div><div class="cards"><article class="card" id="create"><div class="card-icon">✳</div><div class="card-kicker">FOR THE ORGANISER</div><h3>Create an exchange</h3><p>Set your group name, spending limit and invite your favourite people.</p><form id="createForm"><label>Exchange name<input name="name" placeholder="e.g. VIT CSE Secret Santa" maxlength="70" required></label><label>Your name<input name="host" placeholder="Your name" maxlength="40" required></label><label>Spending limit (₹)<input name="budget" type="number" min="1" max="100000" placeholder="e.g. 500" required></label><button class="button green" type="submit">Create my exchange <span>→</span></button><div class="form-message" id="createMessage"></div></form></article><article class="card join-card" id="join"><div class="card-icon">❄</div><div class="card-kicker">GOT AN INVITATION?</div><h3>Join an exchange</h3><p>Enter the code your organiser shared. Your wishlist and assignment stay private.</p><form id="joinForm"><label>Exchange code<input name="code" placeholder="e.g. XMAS24AB" maxlength="12" required></label><button class="button outline" type="submit">Find my exchange <span>→</span></button><div class="form-message" id="joinMessage"></div></form><div class="join-divider"><span>ALREADY REGISTERED?</span></div><form id="loginForm"><label>Your name<input name="name" placeholder="Name used to join" required></label><label>Your passphrase<input name="pin" type="password" placeholder="Your private passphrase" required></label><button class="button dark" type="submit">Sign in to my exchange</button><div class="form-message" id="loginMessage"></div></form></article></div></section>
-<section class="event-panel hidden" id="eventPanel"><div class="event-head"><div><div class="kicker">YOUR EXCHANGE</div><h2 id="eventName">Exchange</h2><p id="eventMeta"></p></div><button class="small-button" id="copyInvite">Copy invite link</button></div><div id="eventContent"></div></section>
-<section class="aws"><div class="aws-mark">aws</div><div><strong>Built for a little holiday magic.</strong><p>Designed with privacy-first assignment handling and ready for AWS deployment.</p></div><span id="awsStatus">Checking services…</span></section></main><footer>Made with <span>♥</span> and a little holiday spirit. <small>Secret Santa, Sorted · 2026</small></footer><div class="toast" id="toast"></div><script src="{{ url_for('static',filename='js/app.js') }}"></script></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#10291f">
+  <meta name="description" content="Secret Santa, Sorted — Multi-city Secret Santa with exclusion rules, zero-leak dropout repair, anonymous Elf Q&amp;A, and AWS DynamoDB support.">
+  <title>Secret Santa, Sorted — Make gifting magical</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;0,800;1,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body data-join-event="{{ join_event|default('') }}" data-missing-event="{{ '1' if missing_event else '0' }}">
+  <div class="snow-bar" aria-hidden="true">✦　·　✧　·　✦　·　✧　·　✦　·　✧　·　✦　·　✧</div>
+
+  <header class="top">
+    <a class="brand" href="/">
+      <span class="brand-icon">✳</span>
+      secret santa<span>, sorted.</span>
+    </a>
+    <nav class="top-nav">
+      <a href="#create">Organise</a>
+      <a href="#join">Join</a>
+      <span class="season-pill">WINTERHACKS · AWS</span>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    {% if missing_event %}
+    <div class="banner banner-warn" id="missingBanner">
+      <strong>Exchange not found</strong> — Code <code>{{ join_event }}</code> doesn't match an active exchange. Double-check the link or create a new one below.
+    </div>
+    {% endif %}
+
+    <section class="hero">
+      <div class="hero-copy">
+        <div class="kicker"><i></i> MULTI-CITY SECRET SANTA, SOLVED</div>
+        <h1>Make it merry.<br><em>Keep it zero-leak.</em></h1>
+        <p>Run a gift exchange across cities with off-limits rules, SHA-256 draw proofs, anonymous Elf Q&amp;A, and one-click dropout repair that updates only the affected giver — never spoiling anyone else.</p>
+        <div class="hero-actions">
+          <a class="button gold" href="#create">＋ Create an exchange</a>
+          <a class="text-link" href="#join">I have an invite code <span>→</span></a>
+        </div>
+        <div class="trust">
+          <span>✦ Off-limits rules solver</span>
+          <span>✦ Zero-leak dropout splice</span>
+          <span>✦ Anonymous Elf Q&amp;A</span>
+        </div>
+      </div>
+
+      <div class="hero-art" aria-hidden="true">
+        <div class="art-glow"></div>
+        <div class="gift gift-back"></div>
+        <div class="gift gift-front">
+          <div class="ribbon-v"></div>
+          <div class="ribbon-h"></div>
+          <div class="bow">〰</div>
+        </div>
+        <div class="spark s1">✧</div>
+        <div class="spark s2">✦</div>
+        <div class="spark s3">✧</div>
+        <div class="art-note">one valid graph.<br>zero spoiled secrets.</div>
+      </div>
+    </section>
+
+    <section class="steps">
+      <div>
+        <b>01</b>
+        <strong>Add rules &amp; invite</strong>
+        <span>Set exclusions, shipping deadlines &amp; share a live QR code.</span>
+      </div>
+      <div>
+        <b>02</b>
+        <strong>Solve &amp; commit</strong>
+        <span>MRV backtracking locks a valid draw with a SHA-256 proof.</span>
+      </div>
+      <div>
+        <b>03</b>
+        <strong>Unwrap &amp; adapt</strong>
+        <span>Handle dropouts silently, chat anonymously &amp; track gifts.</span>
+      </div>
+    </section>
+
+    <section class="event-panel hidden" id="eventPanel" aria-live="polite">
+      <div class="event-head">
+        <div>
+          <div class="kicker" id="eventKicker">YOUR EXCHANGE</div>
+          <h2 id="eventName">Exchange</h2>
+          <p id="eventMeta"></p>
+        </div>
+        <div class="event-head-actions">
+          <button class="small-button" id="showQrBtn" type="button">QR Invite</button>
+          <button class="small-button" id="copyInvite" type="button">Copy link</button>
+          <button class="small-button" id="refreshEventBtn" type="button" title="Refresh exchange">↻</button>
+        </div>
+      </div>
+      <div id="eventContent"></div>
+    </section>
+
+    <section class="workspace" id="workspace">
+      <div class="section-intro">
+        <div class="kicker">LET'S GET FESTIVE</div>
+        <h2>Your exchange starts here.</h2>
+        <p>Create a multi-city group in seconds, or jump back into one with your invite code.</p>
+      </div>
+
+      <div class="cards">
+        <article class="card" id="create">
+          <div class="card-icon">✳</div>
+          <div class="card-kicker">FOR THE ORGANISER</div>
+          <h3>Create an exchange</h3>
+          <p>Set your budget, shipping deadline, and optional email for updates.</p>
+          <form id="createForm">
+            <label>Exchange name
+              <input name="name" placeholder="e.g. Friends Across India 2026" maxlength="70" required>
+            </label>
+            <div class="form-row-2">
+              <label>Your name
+                <input name="host" placeholder="Your name" maxlength="40" required>
+              </label>
+              <label>Currency
+                <select name="currency">
+                  <option value="₹" selected>₹ INR</option>
+                  <option value="$">$ USD</option>
+                  <option value="€">€ EUR</option>
+                  <option value="£">£ GBP</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row-2">
+              <label>Spending limit
+                <input name="budget" type="number" min="1" max="100000" placeholder="e.g. 500" required>
+              </label>
+              <label>Group hub / city <span class="opt">(optional)</span>
+                <input name="city" placeholder="e.g. Multi-city" maxlength="60">
+              </label>
+            </div>
+            <div class="form-row-2">
+              <label>Ship-by date <span class="opt">(optional)</span>
+                <input name="shipping_deadline" type="date">
+              </label>
+              <label>Exchange day <span class="opt">(optional)</span>
+                <input name="exchange_date" type="date">
+              </label>
+            </div>
+            <label>Organiser email <span class="opt">(optional, SES alerts)</span>
+              <input name="host_email" type="email" placeholder="you@example.com">
+            </label>
+            <label class="checkbox-row">
+              <input name="no_mutual_swaps" type="checkbox" checked>
+              <span>Prevent mutual 2-person swaps (no A ↔ B pairs)</span>
+            </label>
+            <button class="button green" type="submit">Create my exchange <span>→</span></button>
+            <div class="form-message" id="createMessage"></div>
+          </form>
+        </article>
+
+        <article class="card join-card" id="join">
+          <div class="card-icon">❄</div>
+          <div class="card-kicker">GOT AN INVITATION?</div>
+          <h3>Find your exchange</h3>
+          <p>Enter the 8-character code your organiser shared. Your match stays strictly private.</p>
+          <form id="joinForm">
+            <label>Exchange code
+              <input name="code" id="joinCodeInput" placeholder="e.g. WINT2026" maxlength="12" required autocomplete="off">
+            </label>
+            <button class="button outline" type="submit">Open exchange <span>→</span></button>
+            <div class="form-message" id="joinMessage"></div>
+          </form>
+
+          <div class="join-divider"><span>ALREADY JOINED?</span></div>
+
+          <form id="loginForm">
+            <label>Your name
+              <input name="name" placeholder="Name used to join" required>
+            </label>
+            <label>Your passphrase
+              <input name="pin" type="password" placeholder="Your private passphrase" required>
+            </label>
+            <button class="button dark" type="submit">Sign in to my private space</button>
+            <div class="form-message" id="loginMessage"></div>
+          </form>
+        </article>
+      </div>
+    </section>
+
+    <section class="feature-strip">
+      <div class="feature-pill">
+        <strong>Guaranteed Solver</strong>
+        <span>MRV backtracking + forward checking with bottleneck hints.</span>
+      </div>
+      <div class="feature-pill">
+        <strong>Zero-Leak Repair</strong>
+        <span>Cycle splice updates only 1 giver when someone drops out or joins late.</span>
+      </div>
+      <div class="feature-pill">
+        <strong>SHA-256 Proof</strong>
+        <span>Verify your own edge commitment directly in your browser.</span>
+      </div>
+      <div class="feature-pill">
+        <strong>Dual AWS Store</strong>
+        <span>Single-table DynamoDB transactions, Lambda adapter &amp; LocalStack ready.</span>
+      </div>
+    </section>
+
+    <section class="aws">
+      <div class="aws-mark">aws</div>
+      <div>
+        <strong>Built for real cloud deployment.</strong>
+        <p id="awsModeText">Checking storage &amp; AWS integrations…</p>
+      </div>
+      <div class="aws-badges" id="awsBadges"></div>
+    </section>
+  </main>
+
+  <footer>
+    Made with <span>♥</span> for WinterHacks 2026. <small>Secret Santa, Sorted · Zero-leak edition</small>
+  </footer>
+
+  <!-- QR Invite Modal -->
+  <div class="modal hidden" id="qrModal" role="dialog" aria-modal="true" aria-labelledby="qrTitle">
+    <div class="modal-backdrop" data-close-modal="qrModal"></div>
+    <div class="modal-card">
+      <button class="modal-close" type="button" data-close-modal="qrModal" aria-label="Close">×</button>
+      <div class="kicker">SCAN TO JOIN</div>
+      <h3 id="qrTitle">Invite your group</h3>
+      <p class="modal-sub">Generated privately on this server — no third-party QR APIs.</p>
+      <div class="qr-frame" id="qrFrame"></div>
+      <div class="qr-code-label" id="qrCodeLabel"></div>
+      <div class="modal-actions">
+        <button class="button green" type="button" id="copyInviteModalBtn">Copy invite link</button>
+      </div>
+    </div>
+  </div>
+
+  <canvas id="confettiCanvas" aria-hidden="true"></canvas>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

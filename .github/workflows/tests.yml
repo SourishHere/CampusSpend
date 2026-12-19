@@ -15,4 +15,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - run: python -m py_compile app.py matching.py storage.py concierge.py aws_services.py qr_svg.py lambda_handler.py
       - run: pytest -q

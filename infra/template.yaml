@@ -1,0 +1,108 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Secret Santa, Sorted — Serverless AWS deployment (API Gateway HTTP API +
+  AWS Lambda + single-table Amazon DynamoDB with TransactWriteItems).
+
+Parameters:
+  FlaskSecretKey:
+    Type: String
+    NoEcho: true
+    MinLength: 24
+    Description: Long random secret key used to sign HttpOnly session cookies.
+  SesFromEmail:
+    Type: String
+    Default: ""
+    Description: Optional verified Amazon SES sender email for draw/gift notifications.
+  BedrockModelId:
+    Type: String
+    Default: ""
+    Description: Optional Amazon Bedrock model ID (e.g. amazon.nova-micro-v1:0) for gift concierge.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 20
+    MemorySize: 256
+    Architectures:
+      - arm64
+
+Resources:
+  SecretSantaTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-data"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  SecretSantaApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        AllowHeaders: ["Content-Type"]
+        AllowOrigins: ["*"]
+
+  SecretSantaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ..
+      Handler: lambda_handler.handler
+      Description: Flask WSGI app serving Secret Santa, Sorted backed by DynamoDB.
+      Environment:
+        Variables:
+          APP_ENV: production
+          COOKIE_SECURE: "1"
+          STORAGE_BACKEND: dynamodb
+          AWS_DDB_TABLE: !Ref SecretSantaTable
+          FLASK_SECRET_KEY: !Ref FlaskSecretKey
+          SES_FROM_EMAIL: !Ref SesFromEmail
+          AWS_BEDROCK_MODEL_ID: !Ref BedrockModelId
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SecretSantaTable
+        - Statement:
+            - Sid: OptionalSesNotifications
+              Effect: Allow
+              Action:
+                - ses:SendEmail
+              Resource: "*"
+            - Sid: OptionalBedrockConcierge
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: "*"
+      Events:
+        RootProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SecretSantaApi
+            Path: /
+            Method: ANY
+        CatchAllProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SecretSantaApi
+            Path: /{proxy+}
+            Method: ANY
+
+Outputs:
+  ApiEndpoint:
+    Description: Public HTTPS URL for Secret Santa, Sorted
+    Value: !Sub "https://${SecretSantaApi}.execute-api.${AWS::Region}.amazonaws.com/"
+  DynamoDBTableName:
+    Description: Single-table DynamoDB name
+    Value: !Ref SecretSantaTable
